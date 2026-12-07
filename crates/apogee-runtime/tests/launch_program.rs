@@ -115,7 +115,9 @@ async fn next_status(
 ) -> Result<(String, ProgramStatus), Box<dyn Error>> {
     loop {
         match tokio::time::timeout(STATUS_DEADLINE, events.recv()).await {
-            Ok(Some(RuntimeEvent::LaunchProgramExited { program, status })) => {
+            Ok(Some(RuntimeEvent::LaunchProgramExited {
+                program, status, ..
+            })) => {
                 return Ok((program, status));
             }
             Ok(Some(_)) => {}
@@ -173,6 +175,11 @@ async fn a_loader_that_returns_early_reports_its_status_while_the_game_runs()
     let session = runtime
         .launch(plan, &CancellationToken::new(), &progress)
         .await?;
+    // What a launch does before aiming anything at the game, and what releases the loader's report:
+    // the report waits for the game's first moments to be decided, so it can say whether it belongs
+    // to a restart.
+    let start = session.settle(&CancellationToken::new()).await?;
+    assert_eq!(start, apogee_runtime::GameStart::Steady);
 
     let (program, status) = next_status(&mut events).await?;
     assert_eq!(

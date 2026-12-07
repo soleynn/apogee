@@ -233,6 +233,13 @@ frozen!(
             },
             "the game-access helper for act exited with Some(3)",
         ),
+        AddonError::GameAccessInterrupted { .. } => (
+            AddonError::GameAccessInterrupted {
+                program: "act".to_owned(),
+                exit: Some(143),
+            },
+            "the game-access helper for act was stopped before it finished, twice",
+        ),
         AddonError::GameAccessTimedOut { .. } => (
             AddonError::GameAccessTimedOut {
                 program: "act".to_owned(),

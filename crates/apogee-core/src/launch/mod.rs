@@ -80,8 +80,17 @@ pub(crate) fn managed_runner(profile: &Profile) -> Result<(&str, &str), CoreErro
 pub(crate) trait GameHandle: Send + Sync {
     /// The resolved game process id.
     fn game_pid(&self) -> i32;
+    /// A handle on where the game is now, for something that targets it again later, when the
+    /// backend tracks one.
+    fn tracker(&self) -> Option<apogee_runtime::GameTracker>;
     /// The prefix the game runs in, when the launch has one.
     fn prefix(&self) -> Option<apogee_runtime::Prefix>;
+    /// Watch the game through its first moments and follow it if it replaces itself, after which
+    /// [`Self::game_pid`] is the copy now running. Asked before anything targets the game.
+    async fn settle(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<apogee_runtime::GameStart, CoreError>;
     /// Resolve when the game process exits (no exit status is available).
     async fn wait(&self) -> Result<(), CoreError>;
     /// Terminate the game process (targeted; not the whole prefix).
@@ -255,6 +264,10 @@ pub(crate) mod fake {
         residual: Option<apogee_runtime::PrefixHealth>,
         fixed: Arc<AtomicBool>,
         recreated: Arc<AtomicBool>,
+        /// What a launched game's first moments come to.
+        start: apogee_runtime::GameStart,
+        /// Whether the run is stopped while those first moments are watched.
+        cancel_on_settle: bool,
     }
 
     impl FakeLaunchBackend {
@@ -306,7 +319,23 @@ pub(crate) mod fake {
                 residual: None,
                 fixed: Arc::new(AtomicBool::new(false)),
                 recreated: Arc::new(AtomicBool::new(false)),
+                start: apogee_runtime::GameStart::Steady,
+                cancel_on_settle: false,
             }
+        }
+
+        /// Stop the run while a launched game's first moments are watched, as a user who quits in
+        /// those seconds does.
+        pub(crate) fn stopped_while_settling(mut self) -> Self {
+            self.cancel_on_settle = true;
+            self
+        }
+
+        /// Let a launched game's first moments come to `start`, as a game that replaced itself (or
+        /// went with nothing in its place) does.
+        pub(crate) fn starting(mut self, start: apogee_runtime::GameStart) -> Self {
+            self.start = start;
+            self
         }
 
         /// Report `health` from a check, and `residual` from a fix.
@@ -484,6 +513,9 @@ pub(crate) mod fake {
             let handle = FakeHandle {
                 exited: Arc::new(Notify::new()),
                 killed: self.killed.clone(),
+                start: self.start,
+                cancel_on_settle: self.cancel_on_settle,
+                pid: std::sync::atomic::AtomicI32::new(fake_game_pid()),
             };
             if self.auto_exit {
                 handle.exited.notify_one();
@@ -492,16 +524,40 @@ pub(crate) mod fake {
         }
     }
 
+    /// The pid a fake launch resolves. Its own: the addon layer refuses zero, which means "my whole
+    /// process group", and a real pid keeps every consumer of it honest.
+    pub(crate) fn fake_game_pid() -> i32 {
+        std::process::id().cast_signed()
+    }
+
     struct FakeHandle {
         exited: Arc<Notify>,
         killed: Arc<AtomicBool>,
+        start: apogee_runtime::GameStart,
+        cancel_on_settle: bool,
+        pid: std::sync::atomic::AtomicI32,
     }
 
     #[async_trait::async_trait]
     impl GameHandle for FakeHandle {
         fn game_pid(&self) -> i32 {
-            // A real pid: the addon layer refuses zero, which means "my whole process group".
-            std::process::id().cast_signed()
+            self.pid.load(Ordering::SeqCst)
+        }
+
+        fn tracker(&self) -> Option<apogee_runtime::GameTracker> {
+            None
+        }
+
+        async fn settle(
+            &self,
+            cancel: &CancellationToken,
+        ) -> Result<apogee_runtime::GameStart, CoreError> {
+            if self.cancel_on_settle {
+                cancel.cancel();
+            }
+            self.pid
+                .store(self.start.target(self.game_pid()), Ordering::SeqCst);
+            Ok(self.start)
         }
 
         fn prefix(&self) -> Option<apogee_runtime::Prefix> {

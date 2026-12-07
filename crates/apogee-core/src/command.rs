@@ -340,6 +340,10 @@ pub struct LaunchProgramExit {
     pub program: String,
     /// Its raw status.
     pub status: apogee_runtime::ProgramStatus,
+    /// Whether the game replaced itself in its first moments, in which case a loader's failure here
+    /// is it giving up on the copy that went: the same event the restart report describes, not a
+    /// second thing that went wrong. Held until that is decided, so it is never told the wrong way.
+    pub game_restarted: bool,
 }
 
 /// Everything wrong with one prefix, from both of the layers that have a view of it.

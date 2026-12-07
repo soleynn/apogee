@@ -87,6 +87,8 @@ pub(crate) enum EventDto {
         code: &'static str,
         program: String,
         status: ProgramStatusDto,
+        /// Whether this is a loader giving up on a copy of the game that replaced itself.
+        game_restarted: bool,
     },
     Error {
         code: &'static str,
@@ -167,6 +169,7 @@ impl From<&Event> for EventDto {
                 code,
                 program: exit.program.clone(),
                 status: ProgramStatusDto::from(exit.status),
+                game_restarted: exit.game_restarted,
             },
             Event::Error(error) => Self::Error {
                 code,
@@ -655,6 +658,13 @@ pub(crate) enum AddonDto {
     Loaded {
         what: String,
     },
+    /// The game replaced itself; the companions follow the new copy, which does not carry what is
+    /// named in `not_loaded`.
+    GameRestarted {
+        from: i32,
+        to: i32,
+        not_loaded: Vec<String>,
+    },
     NotConfirmed {
         what: String,
         waited_seconds: u64,
@@ -716,6 +726,16 @@ impl AddonDto {
                 seconds: *seconds,
             },
             AddonEvent::Loaded { what, .. } => Self::Loaded { what: what.clone() },
+            AddonEvent::GameRestarted {
+                from,
+                to,
+                not_loaded,
+                ..
+            } => Self::GameRestarted {
+                from: *from,
+                to: *to,
+                not_loaded: not_loaded.clone(),
+            },
             AddonEvent::NotConfirmed { what, waited, .. } => {
                 evidence_id.map_or(Self::Unknown { code: event.code() }, |addon| {
                     Self::NotConfirmed {

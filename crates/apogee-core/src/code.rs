@@ -178,6 +178,7 @@ impl StableCode for AddonEvent {
             Self::StillWaiting { .. } => "addon-still-waiting",
             Self::Loaded { .. } => "addon-loaded",
             Self::NotConfirmed { .. } => "addon-not-confirmed",
+            Self::GameRestarted { .. } => "addon-game-restarted",
             Self::RunningUnverified { .. } => "addon-running-unverified",
             _ => "addon-unknown",
         }
@@ -243,6 +244,7 @@ pub const ALL_CODES: &[&str] = &[
     "addon-already-running",
     "addon-failed",
     "addon-finished",
+    "addon-game-restarted",
     "addon-loaded",
     "addon-not-confirmed",
     "addon-running-unverified",

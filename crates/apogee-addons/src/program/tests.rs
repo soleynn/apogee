@@ -635,3 +635,163 @@ fn a_second_wine_server_fails_every_companion_inside_the_prefix() {
         [AddonError::SeparateSession { program, servers: 2 }] if program == Path::new("/opt/act.exe")
     ));
 }
+
+/// How a stand-in helper is ended on the runs it does not answer.
+#[derive(Clone, Copy)]
+enum Ended {
+    /// By a signal, as when it is killed directly.
+    Signal,
+    /// By the status a launcher in front of it relays a termination as.
+    Relayed,
+}
+
+/// A stand-in helper: counts its runs in `count`, is ended `how` on each of the first `stopped` of
+/// them, and otherwise exits with `code`. Run through `sh` rather than written as a script, so no
+/// freshly written file is executed while a sibling test's fork may hold it open.
+fn access_helper(
+    count: &Path,
+    stopped: u32,
+    how: Ended,
+    code: i32,
+) -> apogee_runtime::CompanionSpec {
+    let end = match how {
+        Ended::Signal => "kill -TERM $$",
+        Ended::Relayed => "exit 143",
+    };
+    apogee_runtime::CompanionSpec::host(
+        "sh",
+        vec![
+            "-c".to_owned(),
+            format!(
+                r#"n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"
+                   echo "$APOGEE_PLACED" >> "$1.placed"
+                   if [ "$n" -le "$2" ]; then {end}; fi
+                   exit "$3""#
+            ),
+            "helper".to_owned(),
+            count.display().to_string(),
+            stopped.to_string(),
+            code.to_string(),
+        ],
+    )
+}
+
+fn runs(count: &Path) -> u32 {
+    std::fs::read_to_string(count)
+        .ok()
+        .and_then(|text| text.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// The helper ended mid-run, which is what a container being torn down around it looks like: it
+/// said nothing about the game, so it is run again, and a second run that answers is the answer.
+/// Ended both times is its own failure, after exactly two runs; a helper that answers "no" is not
+/// run again, since asking twice gets the same answer.
+#[tokio::test]
+async fn a_game_access_helper_stopped_mid_run_is_run_once_more() {
+    let runtime = Runtime::new(Fetcher::builder().build().unwrap(), RuntimePaths::default());
+    let cancel = CancellationToken::new();
+    let dir = tempfile::tempdir().unwrap();
+    let helper = Path::new("/prefix/drive_c/Apogee/ACT/access.exe");
+
+    for (name, how) in [("signal", Ended::Signal), ("relayed", Ended::Relayed)] {
+        let once = dir.path().join(format!("once-{name}"));
+        let granted = crate::run_access_helper(
+            &runtime,
+            || access_helper(&once, 1, how, 0),
+            helper,
+            "act",
+            &cancel,
+        )
+        .await;
+        assert!(granted.is_ok(), "{name}: {granted:?}");
+        assert_eq!(runs(&once), 2, "{name}");
+    }
+
+    let always = dir.path().join("always");
+    let stopped = crate::run_access_helper(
+        &runtime,
+        || access_helper(&always, u32::MAX, Ended::Signal, 0),
+        helper,
+        "act",
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(
+            &stopped,
+            Err(AddonError::GameAccessInterrupted { program, exit: None }) if program == "act"
+        ),
+        "{stopped:?}"
+    );
+    assert_eq!(runs(&always), 2);
+
+    let relayed = dir.path().join("relayed-always");
+    let stopped = crate::run_access_helper(
+        &runtime,
+        || access_helper(&relayed, u32::MAX, Ended::Relayed, 0),
+        helper,
+        "act",
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(
+            &stopped,
+            Err(AddonError::GameAccessInterrupted {
+                exit: Some(143),
+                ..
+            })
+        ),
+        "{stopped:?}"
+    );
+
+    let refused = dir.path().join("refused");
+    let answer = crate::run_access_helper(
+        &runtime,
+        || access_helper(&refused, 0, Ended::Signal, 3),
+        helper,
+        "act",
+        &cancel,
+    )
+    .await;
+    assert!(
+        matches!(
+            &answer,
+            Err(AddonError::GameAccessFailed { exit: Some(3), .. })
+        ),
+        "{answer:?}"
+    );
+    assert_eq!(runs(&refused), 1);
+}
+
+/// The second run is placed afresh rather than repeating the first one's placement, so it reaches
+/// the game where it is by then: each run here is told which placement it is.
+#[tokio::test]
+async fn a_rerun_access_helper_is_placed_again() {
+    let runtime = Runtime::new(Fetcher::builder().build().unwrap(), RuntimePaths::default());
+    let dir = tempfile::tempdir().unwrap();
+    let count = dir.path().join("count");
+    let placed = std::sync::atomic::AtomicU32::new(0);
+
+    let granted = crate::run_access_helper(
+        &runtime,
+        || {
+            let n = placed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            access_helper(&count, 1, Ended::Relayed, 0).env(std::collections::BTreeMap::from([(
+                "APOGEE_PLACED".to_owned(),
+                n.to_string(),
+            )]))
+        },
+        Path::new("/prefix/drive_c/Apogee/ACT/access.exe"),
+        "act",
+        &CancellationToken::new(),
+    )
+    .await;
+
+    assert!(granted.is_ok(), "{granted:?}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("count.placed")).unwrap(),
+        "1\n2\n"
+    );
+}

@@ -78,6 +78,9 @@ pub struct GameContext {
     pid: i32,
     prefix: Option<Prefix>,
     launch_env: std::collections::BTreeMap<String, String>,
+    join_container: bool,
+    /// Where the game is now, for a context that outlives the moment its pid was read.
+    tracker: Option<apogee_runtime::GameTracker>,
 }
 
 impl GameContext {
@@ -111,6 +114,8 @@ impl GameContext {
             pid: game_pid,
             prefix: None,
             launch_env: std::collections::BTreeMap::new(),
+            join_container: false,
+            tracker: None,
         })
     }
 
@@ -190,6 +195,65 @@ impl GameContext {
     #[must_use]
     pub const fn launch_env(&self) -> &std::collections::BTreeMap<String, String> {
         &self.launch_env
+    }
+
+    /// The same launch, with companions inside the prefix started in the container the game process
+    /// runs in, entered through that process, rather than through the runner's launcher.
+    ///
+    /// For a game whose container no longer takes programs in through the runner: under umu, one
+    /// whose first program was a loader that has since left, or a game that replaced itself. Started
+    /// through the runner there, a companion would land in a second container with a wine server of
+    /// its own, out of the game's reach. The pid is the game's, so this belongs on a context built
+    /// for the process the game is now.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use apogee_addons::GameContext;
+    /// # use apogee_runtime::Prefix;
+    /// # fn demo(prefix: &Prefix) -> apogee_addons::Result<()> {
+    /// let game = GameContext::in_prefix(4321, prefix)?.joining_container();
+    /// assert!(game.joins_container());
+    /// # Ok(())
+    /// # }
+    /// ```
+    #[must_use]
+    pub const fn joining_container(mut self) -> Self {
+        self.join_container = true;
+        self
+    }
+
+    /// Whether companions inside the prefix enter the game's container through its process.
+    #[must_use]
+    pub const fn joins_container(&self) -> bool {
+        self.join_container
+    }
+
+    /// The same launch, asking `tracker` where the game is each time a companion is placed into its
+    /// container, rather than reusing the pid read when the context was built.
+    ///
+    /// The pid companions are told about stays the one given at construction; this decides only which
+    /// process's container is entered, and checks that process is still the one that was meant.
+    #[must_use]
+    pub fn with_tracker(mut self, tracker: apogee_runtime::GameTracker) -> Self {
+        self.tracker = Some(tracker);
+        self
+    }
+
+    /// `spec` as a companion of this game: entering its container when [`Self::joins_container`],
+    /// and unchanged otherwise.
+    pub(crate) fn place(&self, spec: CompanionSpec) -> CompanionSpec {
+        if self.join_container && spec.prefix().is_some() {
+            match &self.tracker {
+                Some(tracker) => {
+                    let pid = tracker.refresh().unwrap_or_else(|| tracker.pid());
+                    spec.joining(pid, tracker.started())
+                }
+                None => spec.joining(self.pid, None),
+            }
+        } else {
+            spec
+        }
     }
 
     /// The libraries the game's shared environment overrides, which a companion may not override.
@@ -363,7 +427,7 @@ fn spawn(
             });
         }
     };
-    spec = spec.env(child_env(addon, game));
+    spec = game.place(spec).env(child_env(addon, game));
     // A tool that keeps its configuration beside its own binary needs to be started from there.
     if let Some(dir) = addon.program().parent() {
         spec = spec.working_dir(dir);

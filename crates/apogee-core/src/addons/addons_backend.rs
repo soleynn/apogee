@@ -19,7 +19,10 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{AddonBackend, AddonLifecycle, GatedPrograms, LaunchPrograms, Opened, PreparedAddons};
+use super::{
+    AddonBackend, AddonLifecycle, GatedPrograms, LaunchPrograms, Opened, PreparedAddons,
+    StartedGame,
+};
 use crate::command::Event;
 use crate::error::CoreError;
 
@@ -160,7 +163,7 @@ impl AddonBackend for AddonsBackend {
 
     async fn start(
         &self,
-        game_pid: i32,
+        game: StartedGame,
         prefix: Option<Prefix>,
         shared_env: BTreeMap<String, String>,
         programs: GatedPrograms,
@@ -170,6 +173,36 @@ impl AddonBackend for AddonsBackend {
         events: &UnboundedSender<Event>,
     ) -> Box<dyn AddonLifecycle> {
         let (addon_events, relay) = relay(events);
+        let StartedGame {
+            pid: game_pid,
+            join_container,
+            settled,
+            tracker,
+        } = game;
+        let replaced = match settled {
+            apogee_runtime::GameStart::Restarted { from, .. } => Some(from),
+            _ => None,
+        };
+        // A loader puts its payload into the process it starts, and the copy running now was started
+        // by the game. Its proof cannot arrive, so it is said at once rather than waited out.
+        let confirming = match replaced {
+            Some(from) => {
+                let not_loaded = confirming.iter().map(|c| c.what().to_owned()).collect();
+                addon_events.game_restarted(from, game_pid, not_loaded);
+                None
+            }
+            None => confirming,
+        };
+        // Entering the container through the game's process needs nothing from umu, and asking umu to
+        // join is what would start a second container.
+        let shared_env = if join_container {
+            shared_env
+                .into_iter()
+                .filter(|(name, _)| name != "UMU_CONTAINER_NSENTER")
+                .collect()
+        } else {
+            shared_env
+        };
         // A pid the runtime reported cannot be zero or negative, but building the context is
         // fallible, and a launch is not worth failing over a helper: an unusable context simply
         // means no companion runs.
@@ -177,7 +210,12 @@ impl AddonBackend for AddonsBackend {
             Some(prefix) => GameContext::in_prefix(game_pid, prefix),
             None => GameContext::new(game_pid),
         }
-        .map(|game| game.with_launch_env(shared_env));
+        .map(|game| game.with_launch_env(shared_env))
+        .map(|game| match (join_container, tracker) {
+            (true, Some(tracker)) => game.joining_container().with_tracker(tracker),
+            (true, None) => game.joining_container(),
+            (false, _) => game,
+        });
         let mut watches = Vec::new();
         let session = match game {
             Ok(game) => {
@@ -361,6 +399,7 @@ fn report_program_failure(events: &UnboundedSender<Event>, err: &AddonError) {
         what: match err {
             AddonError::ProgramPrefixMismatch { program, .. }
             | AddonError::GameAccessFailed { program, .. }
+            | AddonError::GameAccessInterrupted { program, .. }
             | AddonError::GameAccessTimedOut { program, .. } => program.clone(),
             _ => "programs".to_owned(),
         },
@@ -724,7 +763,12 @@ mod tests {
 
         let lifecycle = backend
             .start(
-                std::process::id().cast_signed(),
+                StartedGame {
+                    pid: std::process::id().cast_signed(),
+                    join_container: false,
+                    settled: apogee_runtime::GameStart::Steady,
+                    tracker: None,
+                },
                 None,
                 BTreeMap::new(),
                 GatedPrograms::default(),
@@ -766,7 +810,12 @@ mod tests {
         );
         let lifecycle = backend
             .start(
-                std::process::id().cast_signed(),
+                StartedGame {
+                    pid: std::process::id().cast_signed(),
+                    join_container: false,
+                    settled: apogee_runtime::GameStart::Steady,
+                    tracker: None,
+                },
                 None,
                 BTreeMap::new(),
                 GatedPrograms::default(),
@@ -795,7 +844,12 @@ mod tests {
 
         let lifecycle = backend
             .start(
-                std::process::id().cast_signed(),
+                StartedGame {
+                    pid: std::process::id().cast_signed(),
+                    join_container: false,
+                    settled: apogee_runtime::GameStart::Steady,
+                    tracker: None,
+                },
                 None,
                 BTreeMap::new(),
                 GatedPrograms::default(),
@@ -812,6 +866,70 @@ mod tests {
         )
         .await
         .map_err(|_| "the teardown never finished")?;
+        Ok(())
+    }
+
+    /// A game that replaced itself does not carry what the launch loaded into the copy it started,
+    /// and the user is told so at once, by name, rather than after a watch for proof that cannot
+    /// come. The watch is not started at all: given no time to wait, a watch would have reported its
+    /// absence before the teardown here.
+    #[tokio::test]
+    async fn a_game_that_replaced_itself_is_reported_without_what_was_loaded()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let backend = backend()?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let resolved = std::process::id().cast_signed();
+        let evidence = LoadEvidence::new(
+            "Dalamud",
+            std::path::Path::new("/nonexistent/never-written.log"),
+            SystemTime::now(),
+        )
+        .within(std::time::Duration::ZERO);
+
+        let lifecycle = backend
+            .start(
+                StartedGame {
+                    pid: resolved + 1,
+                    join_container: true,
+                    settled: apogee_runtime::GameStart::Restarted {
+                        from: resolved,
+                        to: resolved + 1,
+                    },
+                    tracker: None,
+                },
+                None,
+                BTreeMap::new(),
+                GatedPrograms::default(),
+                Vec::new(),
+                Some(evidence),
+                &cancel,
+                &tx,
+            )
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        lifecycle.game_closed(&cancel).await;
+        drop(tx);
+
+        let mut restarts = Vec::new();
+        let mut unconfirmed = 0;
+        while let Some(event) = rx.recv().await {
+            match event {
+                Event::Addon(apogee_addons::AddonEvent::GameRestarted {
+                    from,
+                    to,
+                    not_loaded,
+                    ..
+                }) => restarts.push((from, to, not_loaded)),
+                Event::Addon(apogee_addons::AddonEvent::NotConfirmed { .. }) => unconfirmed += 1,
+                _ => {}
+            }
+        }
+        assert_eq!(
+            restarts,
+            [(resolved, resolved + 1, vec!["Dalamud".to_owned()])]
+        );
+        assert_eq!(unconfirmed, 0, "a proof that cannot arrive was waited for");
         Ok(())
     }
 

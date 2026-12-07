@@ -89,6 +89,12 @@ impl LoadEvidence {
         self
     }
 
+    /// What it reports under.
+    #[must_use]
+    pub fn what(&self) -> &str {
+        &self.what
+    }
+
     /// The file being watched.
     #[must_use]
     pub fn path(&self) -> &Path {
