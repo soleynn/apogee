@@ -4,15 +4,16 @@
 //! which the user picks. KWin keeps a focused full-screen window above every ordinary "keep above"
 //! window, so without help the overlays sink under the game the moment it is focused. A window rule
 //! forcing them into KWin's overlay layer fixes that. Every window in the game's session shares one
-//! class, and overlay titles are free text, so the rule matches that class and excludes the two
-//! windows that must stay ordinary, the game's and ACT's main window, by title. ACT's own dialogs float
-//! above the game too, which is harmless.
+//! class, and overlay titles are free text, so the rule matches that class and excludes the windows
+//! that must stay ordinary by title: the game's, ACT's main window, and XivAlexander's, which runs
+//! inside the game's own process and titles every window it opens with its name. ACT's own dialogs
+//! float above the game too, which is harmless.
 //!
 //! A second rule gives ACT a taskbar entry of its own. A taskbar groups windows by their desktop
 //! file, and with one class for the whole session ACT would otherwise sit inside the game's entry, so
 //! that clicking the game's entry could bring up ACT. The rule names a desktop file of ACT's own for
-//! every window in the session but the game's (overlays carry no taskbar entry, so it changes nothing
-//! for them).
+//! every window in the session but the game's and XivAlexander's, which belong with the game they run
+//! inside (overlays carry no taskbar entry, so it changes nothing for them).
 //!
 //! Both rules are merged into the user's rules file as groups of their own, leaving every rule of
 //! theirs as it was.
@@ -27,7 +28,7 @@ fn rules(class: &str) -> Vec<(&'static str, String)> {
             format!(
                 "Description=Apogee: ACT overlays above the game\n\
                  wmclass={class}\nwmclassmatch=1\n\
-                 title=^(?!FINAL FANTASY XIV$)(?!Advanced Combat Tracker).+$\ntitlematch=3\n\
+                 title=^(?!FINAL FANTASY XIV$)(?!Advanced Combat Tracker)(?!XivAlexander).+$\ntitlematch=3\n\
                  layer=overlay\nlayerrule=2\n"
             ),
         ),
@@ -36,7 +37,7 @@ fn rules(class: &str) -> Vec<(&'static str, String)> {
             format!(
                 "Description=Apogee: ACT in a taskbar entry of its own\n\
                  wmclass={class}\nwmclassmatch=1\n\
-                 title=^(?!FINAL FANTASY XIV$).+$\ntitlematch=3\n\
+                 title=^(?!FINAL FANTASY XIV$)(?!XivAlexander).+$\ntitlematch=3\n\
                  desktopfile={}\ndesktopfilerule=2\n",
                 crate::launch::desktop::act_identity()
             ),
@@ -190,6 +191,8 @@ mod tests {
                 && out.contains("titlematch=3\n")
                 && !out.contains("OverlayForm")
         );
+        // XivAlexander's windows are the game's own: neither raised above it nor grouped with ACT.
+        assert_eq!(out.matches("(?!XivAlexander)").count(), 2, "{out}");
         // A second pass changes nothing, so KWin is not asked to reload every launch.
         assert_eq!(merged(&out, "steam_app_apogee"), out);
     }
