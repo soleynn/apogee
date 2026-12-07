@@ -30,6 +30,7 @@ use crate::error::{
 use crate::metadata::{PrefixMetadata, RunnerRef, SetupRecord};
 use crate::plan::{Prefix, RunnerHandle};
 use crate::progress::{Progress, RuntimeEvent};
+use crate::runner_log::{RunnerLog, WINEBOOT_LOG};
 use crate::spawn::{DEFAULT_GAMEID, Launcher, find_wine};
 
 /// Cap on a single `wineboot` run. A fresh prefix on a loaded machine can take tens of seconds; past
@@ -332,6 +333,10 @@ async fn run_wineboot(
 ) -> Result<(), RuntimeError> {
     let step = wineboot_step(fresh);
     let mut command = wineboot_command(prefix, umu, fresh)?;
+    let log = RunnerLog::new(prefix.path(), WINEBOOT_LOG);
+    let (stdout, stderr) = log.outputs();
+    command.stdout(stdout);
+    command.stderr(stderr);
     let mut child = command.spawn().map_err(|e| {
         prefix_init(
             step,
@@ -352,10 +357,10 @@ async fn run_wineboot(
             await_registry_flush(&prefix.wine_root()).await;
             Ok(())
         }
-        Ok(Some(Ok(status))) => Err(prefix_init(
+        Ok(Some(Ok(status))) => Err(RuntimeError::PrefixInit {
             step,
-            io::Error::other(format!("wineboot exited unsuccessfully: {status}")),
-        )),
+            source: Box::new(log.failure("wineboot", status)),
+        }),
         Ok(Some(Err(source))) => Err(prefix_init(step, source)),
         Ok(None) => {
             let _ = child.start_kill();
@@ -380,7 +385,7 @@ async fn run_wineboot(
 /// Compose the `wineboot` command with the initialization environment.
 ///
 /// `WINEDLLOVERRIDES` disables the Mono and Gecko installers, so a headless init never blocks on
-/// their download prompt. Output is discarded and the child is killed on drop.
+/// their download prompt. Output goes wherever the caller sends it, and the child is killed on drop.
 ///
 /// # Errors
 ///
@@ -418,8 +423,6 @@ fn wineboot_command(
     command.env("WINEDEBUG", "-all");
     command.env("WINEDLLOVERRIDES", "mscoree,mshtml=");
     command.stdin(Stdio::null());
-    command.stdout(Stdio::null());
-    command.stderr(Stdio::null());
     command.kill_on_drop(true);
     Ok(command)
 }
@@ -606,6 +609,36 @@ mod tests {
             .await
             .expect_err("a wineboot that exits non-zero failed the init");
         assert!(!err.is_cancellation(), "{err:?}");
+    }
+
+    /// A failed `wineboot` says what the runner said last, which is where the cause is: here, the
+    /// line umu's container dies with on a host that has no `/usr/bin/true`.
+    #[tokio::test]
+    async fn a_failed_prefix_init_carries_the_runners_last_words() {
+        let (_dir, prefix) = scripted_runner(
+            "echo 'starting' ; echo 'bwrap: execvp true: No such file or directory' >&2 ; exit 1",
+        );
+        std::fs::create_dir_all(prefix.path()).expect("prefix dir");
+
+        let err = run_wineboot(&prefix, Err(HostTool::Umu), true, &CancellationToken::new())
+            .await
+            .expect_err("a wineboot that exits non-zero failed the init");
+        let RuntimeError::PrefixInit { source, .. } = &err else {
+            panic!("{err:?}");
+        };
+        let failure = source
+            .downcast_ref::<crate::RunnerFailure>()
+            .expect("a runner that exited carries its failure");
+        assert_eq!(
+            failure.last_lines(),
+            ["starting", "bwrap: execvp true: No such file or directory"]
+        );
+        assert!(
+            source
+                .to_string()
+                .ends_with("bwrap: execvp true: No such file or directory"),
+            "{source}"
+        );
     }
 
     /// A skeleton with a matching record produces no issues at all.

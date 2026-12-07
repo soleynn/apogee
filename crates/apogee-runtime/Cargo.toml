@@ -29,8 +29,9 @@ lzma-rs = { workspace = true }
 ruzstd = { workspace = true }
 # Companion components are published as zips, so the confined extractor takes that container too.
 zip = { workspace = true }
-# /proc reads via std::fs; pidfd + signals via rustix, keeping #![forbid(unsafe_code)].
-rustix = { workspace = true, features = ["process"] }
+# /proc reads via std::fs; pidfd + signals, and opening a runner log without following a link, via
+# rustix, keeping #![forbid(unsafe_code)].
+rustix = { workspace = true, features = ["fs", "process"] }
 
 [features]
 # Gates tests that need a real host `wine`; run only in the wine-present CI job.
