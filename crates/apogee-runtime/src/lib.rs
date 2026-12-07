@@ -1311,7 +1311,7 @@ mod non_linux {
 
         /// Enter the game's container (see the Linux implementation).
         #[must_use]
-        pub fn joining(self, _game_pid: i32) -> Self {
+        pub fn joining(self, _game_pid: i32, _started: Option<u64>) -> Self {
             self
         }
 
