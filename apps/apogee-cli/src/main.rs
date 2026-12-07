@@ -418,7 +418,7 @@ enum SecretsCommand {
     Status,
     /// Create the sealed secret file without changing which backend future writes use.
     CreateFile,
-    /// Save a profile's account password, read from the terminal.
+    /// Save a profile's account password, read from the terminal, or from stdin when there is none.
     Save(AccountTargetArgs),
     /// Save the secret a profile's account derives its one-time passwords from, read from stdin, and
     /// stop asking for a code. Takes an `otpauth://` link or the bare base32 secret behind it.
@@ -2843,7 +2843,7 @@ fn read_password() -> Result<Secret, CliError> {
     // unattended first run needs no hand on the keyboard. A terminal still gets the silent prompt:
     // an interactive password that echoed would be the regression this must not introduce.
     if !std::io::IsTerminal::is_terminal(&io::stdin()) {
-        return read_piped_secret();
+        return read_piped_secret(io::stdin().lock());
     }
     let password = rpassword::prompt_password("Square Enix password: ")?;
     Ok(Secret::new(password.into_bytes()))
@@ -2855,9 +2855,9 @@ fn read_password() -> Result<Secret, CliError> {
 /// `otpauth` link and wrong for a password, where a leading or trailing space is a character of the
 /// secret and dropping it would store one that never logs in. Only a trailing `\n` and the `\r`
 /// before it are removed, so what was piped in is what the store receives.
-fn read_piped_secret() -> Result<Secret, CliError> {
+fn read_piped_secret(mut input: impl io::BufRead) -> Result<Secret, CliError> {
     let mut line = Zeroizing::new(String::new());
-    if io::stdin().read_line(&mut line)? == 0 {
+    if input.read_line(&mut line)? == 0 {
         return Err("there is no terminal to type a password on, and stdin was empty".into());
     }
     let trimmed = line.strip_suffix('\n').unwrap_or(&line);
@@ -4445,5 +4445,28 @@ mod tests {
         let inner = Link::new("the disk is full", None);
         let outer = Link::new("the disk is full", Some(inner));
         assert_eq!(describe(&outer), "the disk is full");
+    }
+
+    #[test]
+    fn a_piped_password_keeps_its_spaces_and_loses_only_its_line_ending() {
+        for (piped, stored) in [
+            (&b" pass word \n"[..], &b" pass word "[..]),
+            (b"hunter2 \r\n", b"hunter2 "),
+            (b"no-newline", b"no-newline"),
+            (b"first\nsecond\n", b"first"),
+        ] {
+            let secret = read_piped_secret(piped).expect("one line was piped");
+            assert_eq!(
+                secret.expose(),
+                stored,
+                "piped {:?}",
+                String::from_utf8_lossy(piped)
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_pipe_is_refused_rather_than_saved_as_an_empty_password() {
+        assert!(read_piped_secret(&b""[..]).is_err());
     }
 }
