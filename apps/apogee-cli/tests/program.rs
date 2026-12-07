@@ -1,8 +1,9 @@
 //! The program switches, end to end through the binary.
 //!
-//! Switching one is a profile write and nothing else, so these run offline by construction: only
-//! `status` reads a catalog, and it is pointed at a plain-http URL the fetcher refuses before it
-//! connects to anything.
+//! These run offline by construction. Switching one off is a profile write and nothing else;
+//! switching one on also installs it, which needs the profile's runner, and the test runner is in no
+//! catalog: `status` and the install read one only from a plain-http URL the fetcher refuses before
+//! it connects to anything.
 
 use std::path::Path;
 use std::process::{Command, Output};
@@ -67,6 +68,9 @@ fn a_new_profile_runs_no_program() -> std::io::Result<()> {
 
 /// Turning one on says what it is granted, and the switch persists without touching the others. The
 /// `dalamud` family reads the same switch, so the two commands cannot disagree about it.
+///
+/// Turning ACT on also installs it, which fails here with no runner to install with: the command
+/// says so and fails, and the switch stays on so the next launch or prefix fix installs it.
 #[test]
 fn enabling_one_persists_says_what_it_grants_and_leaves_the_others() -> std::io::Result<()> {
     let home = with_profile()?;
@@ -75,18 +79,24 @@ fn enabling_one_persists_says_what_it_grants_and_leaves_the_others() -> std::io:
         home.path(),
         &["program", "enable", "act", "--profile", "main"],
     )?;
-    assert!(out.status.success(), "{out:?}");
+    assert!(!out.status.success(), "{out:?}");
     assert!(stdout(&out).contains(TRUST), "{}", stdout(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("it stays enabled"),
+        "{out:?}"
+    );
     let out = run(home.path(), &["program", "list", "--profile", "main"])?;
     assert_eq!(
         stdout(&out),
         "dalamud\tdisabled\nxivalexander\tdisabled\nact\tenabled\n"
     );
 
-    run(
+    // Dalamud is fetched by the launch that loads it, so switching it on installs nothing.
+    let out = run(
         home.path(),
         &["program", "enable", "dalamud", "--profile", "main"],
     )?;
+    assert!(out.status.success(), "{out:?}");
     let out = run(home.path(), &["dalamud", "status", "--profile", "main"])?;
     assert!(stdout(&out).contains("enabled"), "{}", stdout(&out));
 

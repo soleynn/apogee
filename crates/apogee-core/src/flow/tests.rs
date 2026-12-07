@@ -5112,3 +5112,82 @@ async fn opening_a_program_refuses_what_cannot_be_opened() {
         "{events:?}"
     );
 }
+
+/// Installing a program on its own brings its prefix up and applies that one program's steps, with
+/// no game started, so a program is ready as soon as its box is ticked.
+#[tokio::test]
+async fn installing_a_program_applies_its_setup_without_a_game() {
+    let h = harness_customized(false, |profile| profile.launch.act = true);
+    let launch = Arc::new(FakeLaunchBackend::exiting());
+    let addons = Arc::new(FakeAddons::new());
+    let events = run(
+        program_launch(&h, launch.clone(), addons.clone()),
+        Command::InstallProgram {
+            profile: h.profile,
+            program: crate::ProgramName::Act,
+        },
+    )
+    .await;
+
+    assert!(errors(&events).is_empty(), "{events:?}");
+    assert_eq!(
+        addons.calls(),
+        [
+            AddonCall::SetupApplied { prefix: false },
+            AddonCall::ProgramSetup {
+                programs: vec!["act".to_owned()],
+            },
+        ]
+    );
+    assert!(launch.last_plan().is_none(), "the game was started");
+    assert!(!states(&events).contains(&FlowState::Running));
+}
+
+/// An install that leaves the program's steps undone, or could not read the catalog at all, fails
+/// and says so, rather than reporting a program ready that is not.
+#[rstest::rstest]
+#[case::steps_left(FakeAddons::new().missing_setup(&["act"], &["act"]), "act still missing")]
+#[case::no_catalog(FakeAddons::new().without_a_catalog(), "no signed catalog could be read")]
+#[tokio::test]
+async fn an_install_that_leaves_the_program_missing_fails(
+    #[case] addons: FakeAddons,
+    #[case] reason: &str,
+) {
+    let h = harness_customized(false, |profile| profile.launch.act = true);
+    let events = run(
+        program_launch(&h, Arc::new(FakeLaunchBackend::exiting()), Arc::new(addons)),
+        Command::InstallProgram {
+            profile: h.profile,
+            program: crate::ProgramName::Act,
+        },
+    )
+    .await;
+    assert!(
+        errors(&events)
+            .iter()
+            .any(|e| e.contains("act was not installed") && e.contains(reason)),
+        "{events:?}"
+    );
+}
+
+/// A program the profile has off is not installed: switching it on is what asks for it.
+#[tokio::test]
+async fn installing_a_program_that_is_off_is_refused() {
+    let h = harness(false);
+    let addons = Arc::new(FakeAddons::new());
+    let events = run(
+        program_launch(&h, Arc::new(FakeLaunchBackend::exiting()), addons.clone()),
+        Command::InstallProgram {
+            profile: h.profile,
+            program: crate::ProgramName::Act,
+        },
+    )
+    .await;
+    assert!(
+        errors(&events)
+            .iter()
+            .any(|e| e.contains("does not install act")),
+        "{events:?}"
+    );
+    assert!(addons.calls().is_empty(), "{:?}", addons.calls());
+}
