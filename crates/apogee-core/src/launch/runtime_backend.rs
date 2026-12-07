@@ -295,6 +295,34 @@ impl LaunchBackend for RuntimeLauncher {
         Ok(prepared)
     }
 
+    async fn joining_env(
+        &self,
+        prefix: &Prefix,
+        game_pid: i32,
+    ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
+        if prefix.runner().kind() == RunnerKind::ProtonUmu {
+            // The game's container takes a later program in through a service it registers on the
+            // session bus, which it does only when it was started joinable.
+            if !session_bus_present(&session_bus_name(prefix.path())).await {
+                return Err(CoreError::SessionNotJoinable);
+            }
+            return Ok(std::collections::BTreeMap::from([(
+                "UMU_CONTAINER_NSENTER".to_owned(),
+                "1".to_owned(),
+            )]));
+        }
+        // Plain wine shares a session through the prefix's server, which a program reaches only with
+        // the same synchronization choice the game was started with: read it off the game itself.
+        let environ = std::fs::read(format!("/proc/{game_pid}/environ")).unwrap_or_default();
+        Ok(environ
+            .split(|&byte| byte == 0)
+            .filter_map(|entry| std::str::from_utf8(entry).ok())
+            .filter_map(|entry| entry.split_once('='))
+            .filter(|(name, _)| matches!(*name, "WINEFSYNC" | "WINEESYNC"))
+            .map(|(name, value)| (name.to_owned(), value.to_owned()))
+            .collect())
+    }
+
     async fn check_prefix(
         &self,
         request: &PrefixRequest,
@@ -432,6 +460,11 @@ async fn end_leftover_session(runtime: &Runtime, plan: &LaunchPlan) {
         .working_dir()
         .and_then(std::path::Path::parent)
         .is_none_or(|root| apogee_runtime::game_running(root).unwrap_or(true));
+    // Asked of the recorded session too, which still answers where the install check cannot see the
+    // game, from inside another namespace.
+    #[cfg(target_os = "linux")]
+    let game_running =
+        game_running || crate::launch::leftover::session_game(prefix.path()).is_some();
     if game_running {
         return;
     }

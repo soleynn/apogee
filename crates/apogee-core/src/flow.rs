@@ -91,6 +91,9 @@ pub(crate) struct FlowContext {
     pub(crate) desktop_dir: Option<std::path::PathBuf>,
     /// The desktop's configuration home for the overlay window rule, `None` to leave it alone.
     pub(crate) desktop_config_dir: Option<std::path::PathBuf>,
+    /// The command line a program's menu entry runs to open it into the running game, with
+    /// `{program}` and `{profile}` standing for the program and the profile.
+    pub(crate) program_opener: Option<Vec<String>>,
     pub(crate) backups_dir: std::path::PathBuf,
     pub(crate) frontier: crate::frontier::FrontierAssets,
 }
@@ -158,7 +161,8 @@ fn command_profile(command: &Command) -> Option<Uuid> {
         | Command::Patch { profile, .. }
         | Command::Install { profile, .. }
         | Command::Repair { profile, .. }
-        | Command::Prefix { profile, .. } => Some(*profile),
+        | Command::Prefix { profile, .. }
+        | Command::OpenProgram { profile, .. } => Some(*profile),
         Command::FirstRun(_)
         | Command::ImportXivLauncher(_)
         | Command::Frontier(_)
@@ -237,6 +241,9 @@ async fn run_command(
             local_indexes,
         } => repair(&ctx, profile, local_indexes, &tx, &cancel).await,
         Command::Prefix { profile, action } => prefix(&ctx, profile, action, &tx, &cancel).await,
+        Command::OpenProgram { profile, program } => {
+            open_program(&ctx, profile, program, &tx, &cancel).await
+        }
         Command::FirstRun(request) => first_run(&ctx, request, &tx, &cancel).await,
         Command::ImportXivLauncher(command) => import_xivlauncher(&ctx, command, &tx),
         Command::Frontier(query) => frontier(&ctx, query, &tx, &cancel).await,
@@ -2019,28 +2026,23 @@ async fn launch_game(
     let request = crate::addons::LaunchPrograms {
         dalamud: dalamud_config(profile, session, &settings),
         programs: crate::addons::LaunchPrograms::enabled(&profile.launch),
+        starting: crate::addons::LaunchPrograms::starting(&profile.launch),
         game_version: session.game_version.clone(),
     };
     let prepared_addons = ctx
         .addons
         .prepare_launch(prepared.prefix, request, &mut plan, cancel, tx)
         .await;
-    // ACT's own taskbar entry, from the copy its program row has just placed, when it runs beside the
-    // game. After the programs are installed rather than with the game's entry, which comes earlier:
-    // on a fresh prefix ACT is not there yet at that point.
-    if let (Some(home), Some(prefix)) = (ctx.desktop_dir.clone(), plan.prefix())
-        && profile.launch.act
-    {
-        let act = prefix
-            .drive_c()
-            .join("Apogee/ACT/Advanced Combat Tracker.exe");
-        tokio::task::spawn_blocking(move || {
-            if let Err(error) = crate::launch::desktop::ensure_act(&home, &act) {
-                tracing::warn!(%error, "ACT's taskbar icon was not installed");
-            }
-        });
+    // ACT's own entry, from the copy its program row has just placed. After the programs are
+    // installed rather than with the game's entry, which comes earlier: on a fresh prefix ACT is not
+    // there yet at that point.
+    if let Some(prefix) = plan.prefix() {
+        act_entry(ctx, profile, prefix);
     }
+    // A program installed to be opened later joins the game's session then, so the session has to be
+    // one a later program can join.
     let in_prefix_companion = prepared_addons.programs.any()
+        || crate::addons::LaunchPrograms::opened_later(&profile.launch)
         || profile
             .external
             .iter()
@@ -2117,6 +2119,133 @@ async fn launch_game(
     result?;
     emit(tx, FlowState::Exited);
     Ok(())
+}
+
+/// Keep ACT's desktop entry in step with `profile`: installed from the copy in `prefix` while the
+/// profile installs ACT, and in the application menu when the front end said how to open it.
+/// Best effort and off the caller's path, since a desktop that cannot be told costs an entry and
+/// nothing else.
+fn act_entry(ctx: &FlowContext, profile: &Profile, prefix: &apogee_runtime::Prefix) {
+    let Some(home) = ctx.desktop_dir.clone() else {
+        return;
+    };
+    if !profile.launch.act {
+        return;
+    }
+    let act = prefix
+        .drive_c()
+        .join("Apogee/ACT/Advanced Combat Tracker.exe");
+    if !act.is_file() {
+        return;
+    }
+    let open = ctx
+        .program_opener
+        .as_ref()
+        .map(|command| opener_line(command, crate::ProgramName::Act, profile.id));
+    tokio::task::spawn_blocking(move || {
+        if let Err(error) = crate::launch::desktop::ensure_act(&home, &act, open.as_deref()) {
+            tracing::warn!(%error, "ACT's desktop entry was not installed");
+        }
+    });
+}
+
+/// The opener command line for `program` on `profile`, its placeholders filled in.
+pub(crate) fn opener_line(
+    command: &[String],
+    program: crate::ProgramName,
+    profile: Uuid,
+) -> Vec<String> {
+    command
+        .iter()
+        .map(|arg| {
+            arg.replace("{program}", program.key())
+                .replace("{profile}", &profile.to_string())
+        })
+        .collect()
+}
+
+/// Open the installed `program` into the profile's game, which has to be running already.
+async fn open_program(
+    ctx: &FlowContext,
+    profile_id: Uuid,
+    program: crate::ProgramName,
+    tx: &UnboundedSender<Event>,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    let profile = ctx.store.load_profile(profile_id)?;
+    if program.start(&profile.launch).is_none() {
+        return Err(CoreError::ProgramNotOpenable {
+            program: program.key().to_owned(),
+        });
+    }
+    if !program.is_on(&profile.launch) {
+        return Err(CoreError::ProgramOff {
+            profile: profile.id,
+            program: program.key().to_owned(),
+        });
+    }
+    let prefix_dir = ctx.prefixes_dir.join(prefix_name(&profile));
+    emit(tx, FlowState::CheckingPrefix);
+    let prefix = ctx
+        .launch
+        .check_prefix(&PrefixRequest::try_from(&profile)?, &prefix_dir, cancel, tx)
+        .await?
+        .and_then(|examined| examined.prefix)
+        .ok_or_else(|| CoreError::ProgramOff {
+            profile: profile.id,
+            program: program.key().to_owned(),
+        })?;
+    let Some(game_pid) = running_game_pid(prefix.path(), &profile.game_path)? else {
+        return Err(CoreError::GameNotRunning);
+    };
+    let shared_env = ctx.launch.joining_env(&prefix, game_pid).await?;
+    let game_version =
+        std::fs::read_to_string(crate::patch::repo_ver_path(&profile.game_path, Repo::Game))
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default();
+    act_entry(ctx, &profile, &prefix);
+    emit(tx, FlowState::SupervisingAddons);
+    match ctx
+        .addons
+        .open(
+            game_pid,
+            prefix,
+            shared_env,
+            program.key().to_owned(),
+            game_version,
+            cancel,
+            tx,
+        )
+        .await
+    {
+        crate::addons::Opened::Started | crate::addons::Opened::AlreadyRunning => Ok(()),
+        crate::addons::Opened::NotStarted => Err(CoreError::ProgramNotOpened {
+            program: program.key().to_owned(),
+        }),
+    }
+}
+
+/// The host pid of the profile's game, if it is running: the game in the session a launch recorded
+/// in `prefix`, or else one running from `game_path`.
+#[cfg(target_os = "linux")]
+fn running_game_pid(
+    prefix: &std::path::Path,
+    game_path: &std::path::Path,
+) -> Result<Option<i32>, CoreError> {
+    if let Some(pid) = crate::launch::leftover::session_game(prefix) {
+        return Ok(Some(pid));
+    }
+    Ok(apogee_runtime::running_game(game_path)?.and_then(|game| i32::try_from(game.pid).ok()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn running_game_pid(
+    _prefix: &std::path::Path,
+    _game_path: &std::path::Path,
+) -> Result<Option<i32>, CoreError> {
+    Err(CoreError::Unavailable {
+        command: "opening a program into a running game",
+    })
 }
 
 /// Write `session` to the account's session cache, unless a companion is configured on `profile`.
@@ -2300,10 +2429,14 @@ async fn prefix(
                 // Applied at all because this is the action that resolves what a check reports, and a
                 // check reports both halves: leaving the setup out would name something as wrong in one
                 // command and refuse to act on it in the one that exists to act.
+                let installed = examined.prefix.clone();
                 let missing = ctx
                     .addons
                     .apply_setup(examined.prefix, &programs, cancel, tx)
                     .await;
+                if let Some(prefix) = &installed {
+                    act_entry(ctx, &profile, prefix);
+                }
                 // What is left after the fix, which is what a user has to decide about. An empty
                 // report is the fix having resolved everything.
                 let _ = tx.send(Event::Prefix(PrefixReport {
@@ -2334,7 +2467,11 @@ async fn prefix(
             // A rebuilt prefix is a new one, so it needs the setup a new one gets. Without this, the
             // command that exists to put a prefix back in a known state leaves it in one no other
             // path produces.
+            let installed = fresh.clone();
             ctx.addons.apply_setup(fresh, &programs, cancel, tx).await;
+            if let Some(prefix) = &installed {
+                act_entry(ctx, &profile, prefix);
+            }
         }
     }
     Ok(())
@@ -2354,9 +2491,13 @@ async fn create_prefix(
         .prepare(&request, &prefix_dir, cancel, tx)
         .await?;
     let programs = crate::addons::LaunchPrograms::enabled(&profile.launch);
+    let installed = prepared.prefix.clone();
     ctx.addons
         .apply_setup(prepared.prefix, &programs, cancel, tx)
         .await;
+    if let Some(prefix) = &installed {
+        act_entry(ctx, profile, prefix);
+    }
     Ok(())
 }
 

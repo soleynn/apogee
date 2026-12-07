@@ -206,6 +206,17 @@ impl ExternalAddon {
         self
     }
 
+    /// The same entry, started on `trigger` instead.
+    ///
+    /// For a caller that starts a curated program outside a launch: opened into a game that is
+    /// already running, it has to outlive the short-lived session that opened it, so it is started as
+    /// a tool kept after close and the game's own launch, which owns the session, ends it.
+    #[must_use]
+    pub const fn with_trigger(mut self, trigger: Trigger) -> Self {
+        self.trigger = trigger;
+        self
+    }
+
     /// The environment it asks for.
     #[must_use]
     pub const fn env(&self) -> &BTreeMap<String, String> {

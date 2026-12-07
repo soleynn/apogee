@@ -110,13 +110,71 @@ fn signal(pids: &[i32], signal: rustix::process::Signal) {
     }
 }
 
+/// The host pid of the game in the session recorded in `prefix`, while that session and the game in
+/// it are running.
+///
+/// Found by the process tree rather than by the game's install, because the tree is what every
+/// namespace can read: from inside a container, or an FHS environment such as NixOS's, the game's
+/// working directory is unreadable and its command line holds a wine drive path.
+pub(crate) fn session_game(prefix: &Path) -> Option<i32> {
+    let root = live_root(prefix)?;
+    tree(root).into_iter().find(|&pid| {
+        std::fs::read_to_string(format!("/proc/{pid}/comm"))
+            .is_ok_and(|name| name.trim_end() == "ffxiv_dx11.exe")
+            && stat_fields(pid).is_some_and(|f| f.first().is_some_and(|state| state != "Z"))
+    })
+}
+
+/// The host pid of a process in the session recorded in `prefix` that is running `program`, a path
+/// under the prefix's `C:`.
+///
+/// Matched on the process's own first argument, in either spelling a runner leaves there: the host
+/// path, or the Windows one under `C:`. Separators and case are folded, as Windows paths are
+/// case-insensitive. Scoped to the session's tree, which every namespace can read, so it answers
+/// where reading the process's environment for its prefix cannot.
+pub(crate) fn session_runs(prefix: &Path, drive_c: &Path, program: &Path) -> Option<i32> {
+    let root = live_root(prefix)?;
+    tree(root).into_iter().find(|&pid| {
+        std::fs::read(format!("/proc/{pid}/cmdline")).is_ok_and(|raw| {
+            raw.split(|&byte| byte == 0)
+                .next()
+                .is_some_and(|first| names(&String::from_utf8_lossy(first), drive_c, program))
+        })
+    })
+}
+
+/// Whether a process's first argument `first` names `program`, in its host or its `C:` spelling.
+fn names(first: &str, drive_c: &Path, program: &Path) -> bool {
+    let fold = |text: &str| text.replace('\\', "/").to_lowercase();
+    let folded = fold(first);
+    if folded == fold(&program.to_string_lossy()) {
+        return true;
+    }
+    if program
+        .strip_prefix(drive_c)
+        .is_ok_and(|rest| folded == fold(&format!("c:/{}", rest.to_string_lossy())))
+    {
+        return true;
+    }
+    // A host spelling through a link, such as a prefix's `pfx` link to itself.
+    std::fs::canonicalize(first)
+        .ok()
+        .zip(std::fs::canonicalize(program).ok())
+        .is_some_and(|(a, b)| a == b)
+}
+
 /// End the recorded session in `prefix`, when it is still running. Returns whether there was one.
 ///
-/// The caller has already established that the game is not running; this never looks for it.
+/// Never while the game is in it: a session with a live game is someone's game being played, not
+/// something left behind, however the caller came to think the game had gone.
 pub(crate) async fn end_recorded(prefix: &Path) -> bool {
     let Some(root) = live_root(prefix) else {
         return false;
     };
+    if session_game(prefix).is_some() {
+        tracing::info!(root, "the recorded session still runs the game; leaving it");
+        return false;
+    }
     tracing::info!(root, "ending the session a previous launch left running");
     signal(&tree(root), rustix::process::Signal::TERM);
     for _ in 0..10 {
@@ -164,5 +222,68 @@ mod tests {
         )
         .unwrap();
         assert!(!end_recorded(dir.path()).await);
+    }
+
+    /// A program is recognized in either spelling a runner leaves in its first argument, through a
+    /// link, and not by a name that only shares its file name.
+    #[test]
+    fn a_program_is_named_by_either_spelling_of_its_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let drive_c = dir.path().join("drive_c");
+        let program = drive_c.join("Apogee/ACT/Advanced Combat Tracker.exe");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, b"").unwrap();
+        std::os::unix::fs::symlink(".", dir.path().join("pfx")).unwrap();
+
+        assert!(names(&program.to_string_lossy(), &drive_c, &program));
+        assert!(names(
+            r"C:\Apogee\ACT\Advanced Combat Tracker.exe",
+            &drive_c,
+            &program
+        ));
+        let linked = dir
+            .path()
+            .join("pfx/drive_c/Apogee/ACT/Advanced Combat Tracker.exe");
+        assert!(names(&linked.to_string_lossy(), &drive_c, &program));
+        assert!(!names(
+            r"C:\Other\Advanced Combat Tracker.exe",
+            &drive_c,
+            &program
+        ));
+    }
+
+    /// The game is found inside the recorded session by its process name, and a session the game is
+    /// still running in is never ended.
+    #[tokio::test]
+    async fn a_session_with_the_game_in_it_is_found_and_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // A script, so the process carries the game's name whatever the system's `sleep` is built
+        // as; it stays the script's own process because something follows the sleep.
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let game = dir.path().join("ffxiv_dx11.exe");
+        std::fs::write(&game, format!("#!{}\nsleep 30\ntrue\n", shell.display())).unwrap();
+        std::fs::set_permissions(&game, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let mut root = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("'{}' & wait", game.display()))
+            .spawn()
+            .unwrap();
+        let root_pid = root.id().cast_signed();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let started = start_time(root_pid).unwrap();
+        std::fs::write(record_path(dir.path()), format!("{root_pid} {started}\n")).unwrap();
+
+        let found = session_game(dir.path()).expect("the game in the session");
+        assert_ne!(found, root_pid);
+        assert!(!end_recorded(dir.path()).await);
+        assert!(live_root(dir.path()).is_some());
+
+        signal(&tree(root_pid), rustix::process::Signal::KILL);
+        let _ = root.wait();
+        assert_eq!(session_game(dir.path()), None);
     }
 }

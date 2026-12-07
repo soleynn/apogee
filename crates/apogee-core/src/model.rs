@@ -204,8 +204,26 @@ pub struct LaunchSettings {
     pub dalamud: bool,
     /// Run XivAlexander beside the game. Off by default and per profile.
     pub xivalexander: bool,
-    /// Run ACT with the FFXIV parsing plugin beside the game. Off by default and per profile.
+    /// Install ACT with the FFXIV parsing plugin into the profile's prefix. Off by default and per
+    /// profile. Whether it then starts with the game or only when the user opens it is
+    /// [`LaunchSettings::act_start`].
     pub act: bool,
+    /// When an installed ACT starts. Absent is with the game, which is what a profile that had ACT on
+    /// before the choice existed did.
+    #[serde(default)]
+    pub act_start: ProgramStart,
+}
+
+/// When a program installed beside the game starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ProgramStart {
+    /// Every launch starts it once the game is up.
+    #[default]
+    WithGame,
+    /// It starts only when the user opens it, into the session of a game that is already running.
+    WhenOpened,
 }
 
 /// The service region a profile connects to.

@@ -20,9 +20,9 @@ use apogee_core::{
     ImportFindingResult, ImportOutcome, ImportSource, ImportXivLauncher, LaunchProgramExit,
     ListenerConsent, ListenerSettings, ListenerSources, NextAction, NextCommand, NextVerb, Notice,
     OtpDelivery, OtpSource, Passphrase, PasswordSource, PatchProgress, PrefixAction, PrefixReport,
-    Profile, ProgramConsent, ProgramName, ProgramSetting, ProgramTier, Recoveries, Region, Repo,
-    RunIn, RunOutcome, RunnerSelection, STEAM_APP_ID, STEAM_FREE_TRIAL_APP_ID, Secret,
-    SecretBackend, SecretKind, SecretSweep, SecretsError, Settings, SetupEvent, SetupValue,
+    Profile, ProgramConsent, ProgramName, ProgramSetting, ProgramStart, ProgramTier, Recoveries,
+    Region, Repo, RunIn, RunOutcome, RunnerSelection, STEAM_APP_ID, STEAM_FREE_TRIAL_APP_ID,
+    Secret, SecretBackend, SecretKind, SecretSweep, SecretsError, Settings, SetupEvent, SetupValue,
     SyncChoice, Trigger, Uuid,
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -630,6 +630,30 @@ enum ProgramAction {
     Enable(ProgramArgs),
     /// Stop running it. Nothing is deleted, and nothing contacts its sources while it is off.
     Disable(ProgramArgs),
+    /// Choose when an installed program starts: with every launch, or only when it is opened.
+    Start(ProgramStartArgs),
+    /// Open an installed program into the profile's running game. This is what its menu entry runs.
+    Open(ProgramArgs),
+}
+
+#[derive(Args)]
+struct ProgramStartArgs {
+    /// Which program.
+    #[arg(value_enum)]
+    program: ProgramArg,
+    /// When it starts.
+    #[arg(value_enum)]
+    when: StartArg,
+    #[command(flatten)]
+    target: TargetArgs,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StartArg {
+    /// Once the game is up, on every launch.
+    WithGame,
+    /// Only when it is opened, from its menu entry or `program open`, into a running game.
+    WhenOpened,
 }
 
 #[derive(Args)]
@@ -1311,6 +1335,41 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Commands::Dalamud { action } => {
             dalamud(&core, action)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Program {
+            action: ProgramAction::Open(args),
+        } => {
+            let profile = resolve_profile(&core, &args.target.profile)?;
+            let program = ProgramName::from(args.program);
+            let what = match program {
+                ProgramName::Act => "ACT",
+                ProgramName::Xivalexander => "XivAlexander",
+                _ => "Dalamud",
+            };
+            let command = Command::OpenProgram {
+                profile: profile.id,
+                program,
+            };
+            // Run from a menu entry there is no terminal to read a failure in, so it is also put up
+            // as a desktop notification.
+            let mut failure = None;
+            let status = drive_observing(&core, command, event_format, |event| {
+                if let Event::Error(error) = event
+                    && failure.is_none()
+                {
+                    failure = Some(open_failure_text(error, what));
+                }
+                Ok(())
+            })
+            .await?;
+            if let Some(text) = failure
+                && !std::io::IsTerminal::is_terminal(&io::stderr())
+            {
+                let _ = std::process::Command::new("notify-send")
+                    .args(["--app-name=Apogee", "--icon=apogee-act", "Apogee", &text])
+                    .status();
+            }
+            Ok(status)
         }
         Commands::Program { action } => {
             program(&core, action).await?;
@@ -2108,6 +2167,26 @@ async fn program(core: &Core, action: ProgramAction) -> Result<(), CliError> {
             println!("disabled {} for {}", name.key(), profile.name);
             Ok(())
         }
+        ProgramAction::Start(args) => {
+            let profile = resolve_profile(core, &args.target.profile)?;
+            let name = ProgramName::from(args.program);
+            let start = match args.when {
+                StartArg::WithGame => ProgramStart::WithGame,
+                StartArg::WhenOpened => ProgramStart::WhenOpened,
+            };
+            let profile = core.set_program_start(profile.id, name, start)?;
+            match start {
+                ProgramStart::WhenOpened => println!(
+                    "{} starts for {} only when opened, into a running game",
+                    name.key(),
+                    profile.name
+                ),
+                _ => println!("{} starts with the game for {}", name.key(), profile.name),
+            }
+            Ok(())
+        }
+        // Driven as a command by the dispatch, since it streams events like a launch does.
+        ProgramAction::Open(_) => Ok(()),
     }
 }
 
@@ -2121,6 +2200,11 @@ fn print_program_status(setting: &ProgramSetting) {
             "disabled"
         }
     );
+    match setting.start {
+        Some(ProgramStart::WhenOpened) => println!("starts: when opened"),
+        Some(_) => println!("starts: with the game"),
+        None => {}
+    }
     println!("trust: {TRUST_SENTENCE}");
     let Some(row) = &setting.row else {
         println!("catalog: no row could be read for it");
@@ -2467,7 +2551,8 @@ fn gather(core: &Core, args: &PlayArgs) -> Result<(Uuid, PasswordSource, OtpSour
 /// Build the core against the real network transport and platform-resolved storage. Under the
 /// `fixtures` feature a scripted transport may be substituted (the launch backend stays real).
 fn build_core() -> Result<Core, CliError> {
-    let config = CoreConfig::try_from_env()?;
+    let mut config = CoreConfig::try_from_env()?;
+    config.program_opener = program_opener();
     let passphrase = std::sync::Arc::new(TerminalPassphrase);
     #[cfg(feature = "fixtures")]
     if let Some(transport) = fixtures::transport() {
@@ -2476,6 +2561,39 @@ fn build_core() -> Result<Core, CliError> {
         )?);
     }
     Ok(Core::with_passphrase(config, passphrase)?)
+}
+
+/// What a failed `program open` of `what` says to someone who clicked its menu entry.
+fn open_failure_text(error: &apogee_core::CoreError, what: &str) -> String {
+    use apogee_core::CoreError;
+    match error {
+        CoreError::GameNotRunning => format!("Start the game first: {what} opens beside it."),
+        CoreError::SessionNotJoinable => format!(
+            "The game was started before {what} was installed. Restart the game, then open {what}."
+        ),
+        CoreError::ProgramOff { .. } => format!("{what} is not installed for this profile."),
+        other => format!("{what} did not open: {other}"),
+    }
+}
+
+/// The command line a program's menu entry runs: this executable, opening the program into the
+/// profile's running game. `APOGEE_OPENER_WRAPPER` names a command to run it under, split on
+/// whitespace, for a system where the launcher itself is started inside one (an FHS environment on
+/// NixOS, say), so the entry starts it the same way.
+fn program_opener() -> Option<Vec<String>> {
+    let exe = std::env::current_exe().ok()?.to_str()?.to_owned();
+    let mut line: Vec<String> = std::env::var("APOGEE_OPENER_WRAPPER")
+        .map(|wrapper| wrapper.split_whitespace().map(str::to_owned).collect())
+        .unwrap_or_default();
+    line.extend([
+        exe,
+        "program".to_owned(),
+        "open".to_owned(),
+        "{program}".to_owned(),
+        "--profile".to_owned(),
+        "{profile}".to_owned(),
+    ]);
+    Some(line)
 }
 
 /// Run `cmd`, printing each event and wiring Ctrl-C to a targeted shutdown of the game.

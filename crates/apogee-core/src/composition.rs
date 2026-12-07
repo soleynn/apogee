@@ -109,6 +109,11 @@ pub struct CoreConfig {
     /// The desktop's configuration home, where a KWin rule keeping ACT's overlays above the game goes.
     /// `None` leaves the desktop's configuration alone.
     pub desktop_config_dir: Option<PathBuf>,
+    /// The command line that opens an installed program into the running game, which a program's
+    /// application-menu entry runs. `{program}` in an argument stands for the program's name and
+    /// `{profile}` for the profile's id. Only the front end knows how it is itself started, so it
+    /// supplies this; `None` gives a program no menu entry.
+    pub program_opener: Option<Vec<String>>,
 }
 
 impl CoreConfig {
@@ -137,6 +142,7 @@ impl CoreConfig {
             frontier_dir: base.join("frontier"),
             desktop_dir: None,
             desktop_config_dir: None,
+            program_opener: None,
         }
     }
 
@@ -170,6 +176,7 @@ impl CoreConfig {
             frontier_dir: data.join("apogee/frontier"),
             desktop_dir: cfg!(target_os = "linux").then(|| data.clone()),
             desktop_config_dir: cfg!(target_os = "linux").then_some(config),
+            program_opener: None,
         })
     }
 }
@@ -396,6 +403,7 @@ pub struct Core {
     prefixes_dir: PathBuf,
     desktop_dir: Option<PathBuf>,
     desktop_config_dir: Option<PathBuf>,
+    program_opener: Option<Vec<String>>,
     backups_dir: PathBuf,
     patch_store: PathBuf,
     frontier: crate::frontier::FrontierAssets,
@@ -517,6 +525,7 @@ impl Core {
             frontier_dir,
             desktop_dir,
             desktop_config_dir,
+            program_opener,
         } = config;
         let store = Store::new(store_dir);
         // The keep-patches preference is read once here (a corrupt settings file defaults it off; the
@@ -580,6 +589,7 @@ impl Core {
             prefixes_dir,
             desktop_dir,
             desktop_config_dir,
+            program_opener,
             backups_dir,
             patch_store,
             frontier,
@@ -1014,6 +1024,41 @@ impl Core {
         let mut record = stored_profile(&self.store, profile)?;
         program.set(&mut record.launch, false);
         self.write_profile(&record)?;
+        // Its menu entry goes with it, unless another profile still installs it.
+        if program == crate::ProgramName::Act
+            && let Some(home) = &self.desktop_dir
+            && !self
+                .store
+                .list_profiles()?
+                .iter()
+                .any(|other| other.launch.act)
+            && let Err(error) = crate::launch::desktop::remove_act(home)
+        {
+            tracing::warn!(%error, "ACT's desktop entry was not removed");
+        }
+        Ok(record)
+    }
+
+    /// Set when `program` starts on `profile`: with every launch, or only when the user opens it into
+    /// a running game. Grants nothing new, so it takes no consent: what runs is still only what the
+    /// program's own switch allows.
+    ///
+    /// # Errors
+    /// [`CoreError::NoProfile`] if there is no such profile, [`CoreError::ProgramNotOpenable`] for a
+    /// program whose start is not a choice, or the store's own failure.
+    pub fn set_program_start(
+        &self,
+        profile: Uuid,
+        program: crate::ProgramName,
+        start: crate::ProgramStart,
+    ) -> Result<Profile, CoreError> {
+        let mut record = stored_profile(&self.store, profile)?;
+        if !program.set_start(&mut record.launch, start) {
+            return Err(CoreError::ProgramNotOpenable {
+                program: program.key().to_owned(),
+            });
+        }
+        self.write_profile(&record)?;
         Ok(record)
     }
 
@@ -1047,6 +1092,7 @@ impl Core {
             .map(|program| crate::ProgramSetting {
                 program,
                 enabled: program.is_on(&record.launch),
+                start: program.start(&record.launch),
                 row: rows.iter().find(|row| row.program == program).cloned(),
             })
             .collect())
@@ -1759,6 +1805,7 @@ impl Core {
             prefixes_dir: self.prefixes_dir.clone(),
             desktop_dir: self.desktop_dir.clone(),
             desktop_config_dir: self.desktop_config_dir.clone(),
+            program_opener: self.program_opener.clone(),
             backups_dir: self.backups_dir.clone(),
             frontier: self.frontier.clone(),
         }

@@ -57,6 +57,9 @@ pub(crate) struct LaunchPrograms {
     /// The curated programs the profile turns on, by catalog row name. Empty is the whole of the
     /// opt-out: a program not named here is never planned, fetched, gated or started.
     pub(crate) programs: Vec<String>,
+    /// Those of [`Self::programs`] that start with the game, gated before the spawn. The rest are
+    /// installed and wait for the user to open them.
+    pub(crate) starting: Vec<String>,
     /// The game version this launch runs, which each program's gate is checked against.
     pub(crate) game_version: String,
 }
@@ -72,6 +75,23 @@ impl LaunchPrograms {
             .filter(|(_, on)| *on)
             .map(|(name, _)| name.to_owned())
             .collect()
+    }
+
+    /// Those of [`Self::enabled`] that a launch starts once the game is up.
+    pub(crate) fn starting(launch: &crate::model::LaunchSettings) -> Vec<String> {
+        [crate::ProgramName::Xivalexander, crate::ProgramName::Act]
+            .into_iter()
+            .filter(|program| program.starts_with_game(launch))
+            .map(|program| program.key().to_owned())
+            .collect()
+    }
+
+    /// Whether any program is installed to be opened into the game later, which the game's session
+    /// has to be started joinable for.
+    pub(crate) fn opened_later(launch: &crate::model::LaunchSettings) -> bool {
+        crate::ProgramName::ALL.into_iter().any(|program| {
+            program.is_on(launch) && program.start(launch) == Some(crate::ProgramStart::WhenOpened)
+        })
     }
 }
 
@@ -236,6 +256,37 @@ pub(crate) trait AddonBackend: Send + Sync {
         cancel: &CancellationToken,
         events: &UnboundedSender<Event>,
     ) -> Box<dyn AddonLifecycle>;
+
+    /// Open the installed curated `program` into the session of a game that is already running,
+    /// as `pid` on the host, and wait for the proof that it came up.
+    ///
+    /// The same gates a launch applies, against `game_version`, and the same game-access helper,
+    /// then the program alone, started so that it outlives this call: the launch that owns the game's
+    /// session ends it with the game. `shared_env` is what joins that session, as for
+    /// [`Self::start`]. Infallible like the rest of this seam: what went wrong is narrated on
+    /// `events`, and the answer says only whether it is running now.
+    #[allow(clippy::too_many_arguments)]
+    async fn open(
+        &self,
+        game_pid: i32,
+        prefix: Prefix,
+        shared_env: BTreeMap<String, String>,
+        program: String,
+        game_version: String,
+        cancel: &CancellationToken,
+        events: &UnboundedSender<Event>,
+    ) -> Opened;
+}
+
+/// How opening an installed program into a running game went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opened {
+    /// It was started into the game's session.
+    Started,
+    /// A copy was already running there, and was left alone.
+    AlreadyRunning,
+    /// It was not started; why is already on the event stream.
+    NotStarted,
 }
 
 /// The teardown one launch's companions are owed.

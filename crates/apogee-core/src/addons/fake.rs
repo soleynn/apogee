@@ -173,9 +173,10 @@ impl AddonBackend for FakeAddons {
             });
         }
         // The gate a real catalog applies, reduced to the one a test scripts: a skipped program is
-        // narrated as a caveat under its own name and left out, and the rest pass.
+        // narrated as a caveat under its own name and left out, and the rest pass. Only what starts
+        // with the game is gated; the rest is installed and waits to be opened.
         let mut passed = Vec::new();
-        for program in &request.programs {
+        for program in &request.starting {
             if self.skipping.contains(program) {
                 let _ = events.send(Event::Setup(SetupEvent::Caveat {
                     what: program.clone(),
@@ -247,6 +248,19 @@ impl AddonBackend for FakeAddons {
         _events: &UnboundedSender<Event>,
     ) -> Option<Vec<crate::ProgramRow>> {
         None
+    }
+
+    async fn open(
+        &self,
+        _game_pid: i32,
+        _prefix: Prefix,
+        _shared_env: std::collections::BTreeMap<String, String>,
+        _program: String,
+        _game_version: String,
+        _cancel: &CancellationToken,
+        _events: &UnboundedSender<Event>,
+    ) -> super::Opened {
+        super::Opened::NotStarted
     }
 
     async fn start(
