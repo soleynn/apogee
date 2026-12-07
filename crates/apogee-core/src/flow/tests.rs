@@ -4615,7 +4615,10 @@ fn prefix_tool(path: &str, run_in: RunIn) -> ExternalAddon {
 /// no container join: the only thing that would have joined it was skipped.
 #[tokio::test]
 async fn a_program_off_its_game_version_is_skipped_and_the_game_still_starts() {
-    let h = harness_customized(false, |profile| profile.launch.act = true);
+    let h = harness_customized(false, |profile| {
+        profile.launch.act = true;
+        profile.launch.act_start = crate::ProgramStart::WithGame;
+    });
     let launch =
         Arc::new(FakeLaunchBackend::exiting().on_runner(apogee_runtime::RunnerKind::ProtonUmu));
     let addons = Arc::new(FakeAddons::new().skipping("act"));

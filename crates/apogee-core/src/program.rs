@@ -349,17 +349,29 @@ mod tests {
         let mut launch = LaunchSettings::default();
         assert_eq!(
             ProgramName::Act.start(&launch),
-            Some(ProgramStart::WithGame)
+            Some(ProgramStart::WhenOpened)
         );
-        assert!(!ProgramName::Act.starts_with_game(&launch));
         launch.act = true;
-        assert!(ProgramName::Act.starts_with_game(&launch));
-        assert!(ProgramName::Act.set_start(&mut launch, ProgramStart::WhenOpened));
         assert!(!ProgramName::Act.starts_with_game(&launch));
+        assert!(ProgramName::Act.set_start(&mut launch, ProgramStart::WithGame));
+        assert!(ProgramName::Act.starts_with_game(&launch));
         for fixed in [ProgramName::Dalamud, ProgramName::Xivalexander] {
             assert_eq!(fixed.start(&launch), None);
             assert!(!fixed.set_start(&mut launch, ProgramStart::WhenOpened));
         }
+    }
+
+    /// A new profile opens ACT only when asked, but one stored before the choice existed, with no
+    /// start recorded, keeps starting it with the game as it always did.
+    #[test]
+    fn act_opens_when_asked_unless_the_profile_predates_the_choice() {
+        let new = LaunchSettings::default();
+        assert_eq!(new.act_start, ProgramStart::WhenOpened);
+
+        let mut stored = serde_json::to_value(&new).unwrap();
+        stored.as_object_mut().unwrap().remove("act_start").unwrap();
+        let old: LaunchSettings = serde_json::from_value(stored).unwrap();
+        assert_eq!(old.act_start, ProgramStart::WithGame);
     }
 
     fn profile() -> Profile {
