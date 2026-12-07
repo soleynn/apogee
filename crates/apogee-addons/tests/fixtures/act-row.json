@@ -1,0 +1,176 @@
+{
+  "name": "act",
+  "version": "3.8.5.288+plugin-3.0.3.5+apogee-964434d9",
+  "tier": "best_effort",
+  "note": "Runs in the game's wine session with the FFXIV parsing plugin.",
+  "caveats": [
+    "ACT and its FFXIV plugin are third-party programs that read the game's memory and network traffic, and run with your account's access to this computer."
+  ],
+  "game_versions": [
+    "2026.11.03.0000.0000"
+  ],
+  "runners": [
+    {
+      "name": "GE-Proton",
+      "version": "11-12"
+    }
+  ],
+  "claims": [
+    "pipe:deucalion"
+  ],
+  "steps": [
+    {
+      "name": "act-dotnet",
+      "reason": "The .NET Framework 4.8 runtime ACT and its plugins are built for.",
+      "verify": [
+        "windows/Microsoft.NET/Framework64/v4.0.30319/clr.dll"
+      ],
+      "ops": [
+        {
+          "winetricks": {
+            "verb": "dotnet48"
+          }
+        }
+      ]
+    },
+    {
+      "name": "act-files",
+      "reason": "ACT itself, from its official release.",
+      "verify": [
+        "Apogee/ACT/Advanced Combat Tracker.exe"
+      ],
+      "ops": [
+        {
+          "files": {
+            "url": "https://github.com/EQAditu/AdvancedCombatTracker/releases/download/3.8.5.288/ACTv3.zip",
+            "sha256": "1a0ca91375d79daf3d2cbbb2920c90dbc40f3be2421cdc6765d93e27bf25e4b0",
+            "archive": {
+              "format": "zip"
+            },
+            "into": "Apogee/ACT"
+          }
+        }
+      ]
+    },
+    {
+      "name": "act-plugin",
+      "reason": "The FFXIV parsing plugin, from its official release.",
+      "verify": [
+        "Apogee/ACT/Plugins/FFXIV_ACT_Plugin/FFXIV_ACT_Plugin.dll"
+      ],
+      "ops": [
+        {
+          "files": {
+            "url": "https://github.com/ravahn/FFXIV_ACT_Plugin/releases/download/3.0.3.5/FFXIV_ACT_Plugin_3.0.3.5.zip",
+            "sha256": "9e1487831e9b9d89a4452cb75cec4cbef578ab43b2246733eb1ecce03cb28011",
+            "archive": {
+              "format": "zip"
+            },
+            "into": "Apogee/ACT/Plugins/FFXIV_ACT_Plugin",
+            "rename": {
+              "deucalion-1.5.1.distrib.dll": "deucalion-1.5.1.dll"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "act-settings",
+      "seeded": true,
+      "reason": "Registers the plugin and turns off the update check, once; later settings are the user's.",
+      "verify": [
+        "Apogee/ACT/Config/Advanced Combat Tracker.config.xml"
+      ],
+      "ops": [
+        {
+          "files": {
+            "url": "https://example.invalid/act/act-settings.tar.gz",
+            "sha256": "582c944d394cc688ff0abe679a2c37318deda19e7a6393300e9b7030ddcbae62",
+            "archive": {
+              "format": "tar.gz"
+            },
+            "into": "Apogee/ACT"
+          }
+        }
+      ]
+    },
+    {
+      "name": "act-cleartype",
+      "reason": "Smooths text as Windows does by default; a fresh prefix draws ACT's text unsmoothed.",
+      "ops": [
+        {
+          "registry": {
+            "key": "HKCU\\Control Panel\\Desktop",
+            "name": "FontSmoothing",
+            "type": "string",
+            "value": "2"
+          }
+        },
+        {
+          "registry": {
+            "key": "HKCU\\Control Panel\\Desktop",
+            "name": "FontSmoothingType",
+            "type": "dword",
+            "value": "2"
+          }
+        },
+        {
+          "registry": {
+            "key": "HKCU\\Control Panel\\Desktop",
+            "name": "FontSmoothingGamma",
+            "type": "dword",
+            "value": "1400"
+          }
+        },
+        {
+          "registry": {
+            "key": "HKCU\\Control Panel\\Desktop",
+            "name": "FontSmoothingOrientation",
+            "type": "dword",
+            "value": "1"
+          }
+        }
+      ]
+    },
+    {
+      "name": "act-game-access",
+      "reason": "The launcher's helper that gives programs beside the game access to it.",
+      "verify": [
+        "Apogee/ACT/apogee-game-access.exe"
+      ],
+      "ops": [
+        {
+          "files": {
+            "url": "https://example.invalid/act/act-game-access.tar.gz",
+            "sha256": "24195036e1e667b984a92189714835f9f499e8b112d66ad1ffd09d6d22242f6b",
+            "archive": {
+              "format": "tar.gz"
+            },
+            "into": "Apogee/ACT"
+          }
+        }
+      ]
+    }
+  ],
+  "start": {
+    "program": "Apogee/ACT/Advanced Combat Tracker.exe",
+    "args": [
+      "-portable"
+    ],
+    "trigger": "with_game"
+  },
+  "game_access": "Apogee/ACT/apogee-game-access.exe",
+  "updater_keys": [
+    {
+      "file": "Apogee/ACT/Config/Advanced Combat Tracker.config.xml",
+      "format": "xml_setting",
+      "key": "cbAutoCheck",
+      "off": "False"
+    }
+  ],
+  "evidence": {
+    "path": "Apogee/ACT/FFXIVLogs",
+    "window_s": 180,
+    "contains": "Successfully injected Deucalion"
+  }
+}

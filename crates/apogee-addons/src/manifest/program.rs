@@ -634,6 +634,50 @@ pub(crate) mod tests {
         }
     }
 
+    /// The row `scripts/act-program-row.py` prints parses whole, so the authoring script and this
+    /// schema cannot drift apart unnoticed. Regenerate the fixture with the script's `build` command.
+    #[test]
+    fn the_authored_act_row_parses() {
+        let row: serde_json::Value =
+            serde_json::from_str(include_str!("../../tests/fixtures/act-row.json")).expect("json");
+        let manifest = with_programs(&[row]);
+        assert!(
+            manifest.refused_programs.is_empty(),
+            "{:?}",
+            manifest.refused_programs
+        );
+        let act = manifest.program("act").expect("row");
+        assert_eq!(act.steps.len(), 6);
+        assert!(act.game_access.is_some());
+        assert!(
+            act.evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.contains.is_some())
+        );
+        assert!(
+            act.steps
+                .iter()
+                .any(|step| step.seeded && step.verb.name == "act-settings")
+        );
+        assert_eq!(act.start.args, ["-portable"]);
+        assert_eq!(act.claims, ["pipe:deucalion"]);
+        let plugin = act
+            .steps
+            .iter()
+            .find(|step| step.verb.name == "act-plugin")
+            .expect("plugin step");
+        match plugin.verb.ops.as_slice() {
+            [crate::manifest::VerbOp::Files { artifact, .. }] => assert_eq!(
+                artifact.renames,
+                [(
+                    std::path::PathBuf::from("deucalion-1.5.1.distrib.dll"),
+                    std::path::PathBuf::from("deucalion-1.5.1.dll")
+                )]
+            ),
+            other => panic!("expected one files op, got {other:?}"),
+        }
+    }
+
     /// A winetricks step is a program's alone, names a plain verb, and must say which files prove it.
     #[test]
     fn a_winetricks_step_is_held_to_its_rules() {
