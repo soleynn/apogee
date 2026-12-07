@@ -431,7 +431,7 @@ impl PrefixHealth {
 }
 
 /// A host-side tool this crate has to run, named by [`RuntimeError::MissingHostTool`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HostTool {
     /// `wine`.
@@ -442,6 +442,13 @@ pub enum HostTool {
     Tar,
     /// `umu-run`.
     Umu,
+    /// A program that gives `umu-run` the FHS layout its container needs (`steam-run`), on a host
+    /// laid out otherwise (NixOS).
+    ///
+    /// Named where a managed umu is installed but would die inside its container for want of
+    /// `/usr/bin` and `/usr/lib`, so the failure says what to install rather than arriving as a
+    /// prefix that never initialized.
+    FhsWrapper,
     /// `flatpak-spawn`, the only way a confined process starts a program outside its sandbox.
     ///
     /// It belongs to the runtime rather than to the application, so a build can be missing one
