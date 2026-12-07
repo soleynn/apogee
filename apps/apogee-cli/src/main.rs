@@ -628,7 +628,9 @@ enum ProgramAction {
     /// Run it with the game from the next launch on. It is installed on that launch, or by a prefix
     /// fix, not now.
     Enable(ProgramArgs),
-    /// Stop running it. Nothing is deleted, and nothing contacts its sources while it is off.
+    /// Stop running it. Its files, settings and logs stay in the prefix, and nothing contacts its
+    /// sources while it is off. An application's menu entry and window rules go once no profile has
+    /// it on.
     Disable(ProgramArgs),
     /// Choose when an installed program starts: with every launch, or only when it is opened.
     Start(ProgramStartArgs),

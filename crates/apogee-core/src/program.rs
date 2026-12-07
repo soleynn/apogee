@@ -99,6 +99,69 @@ impl ProgramName {
     pub const fn starts_with_game(self, launch: &LaunchSettings) -> bool {
         self.is_on(launch) && !matches!(self.start(launch), Some(ProgramStart::WhenOpened))
     }
+
+    /// How the desktop shows it, for a program that is an application of its own: one the user opens
+    /// from the application menu and closes like any other, in a taskbar entry of its own. `None`
+    /// for one that only runs inside the game. Exactly the programs whose start is a choice (see
+    /// [`Self::start`]), since an application is what can be opened into a running game.
+    #[must_use]
+    pub(crate) const fn desktop_app(self) -> Option<DesktopApp> {
+        match self {
+            Self::Act => Some(DesktopApp {
+                identity: "apogee-act",
+                name: "Advanced Combat Tracker",
+                comment: "Opens ACT beside the running game",
+                exe: "Apogee/ACT/Advanced Combat Tracker.exe",
+                window_title: "Advanced Combat Tracker",
+            }),
+            Self::Dalamud | Self::Xivalexander => None,
+        }
+    }
+
+    /// The title every window it opens starts with, for a program that runs inside the game's own
+    /// process: its windows are the game's, so they stay with the game in the taskbar and are never
+    /// raised above it. `None` for one that opens no windows, or one that is an application.
+    #[must_use]
+    pub(crate) const fn game_window_title(self) -> Option<&'static str> {
+        match self {
+            Self::Xivalexander => Some("XivAlexander"),
+            Self::Dalamud | Self::Act => None,
+        }
+    }
+}
+
+/// What the Linux desktop knows a program by when it is an application of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DesktopApp {
+    /// The basename its icon and desktop entry are installed under, which is also the desktop file
+    /// its taskbar rule names and the group of that rule.
+    pub(crate) identity: &'static str,
+    /// Its name in the application menu.
+    pub(crate) name: &'static str,
+    /// Its entry's comment.
+    pub(crate) comment: &'static str,
+    /// Its executable, relative to the prefix's `C:`, which its icon is read from.
+    pub(crate) exe: &'static str,
+    /// The title its main window starts with. That window stays an ordinary one, out of the layer
+    /// its overlays are raised into, and is what its taskbar entry gathers.
+    pub(crate) window_title: &'static str,
+}
+
+impl DesktopApp {
+    /// Every program that is an application, in the order a report lists them.
+    pub(crate) fn all() -> impl Iterator<Item = (ProgramName, Self)> {
+        ProgramName::ALL
+            .into_iter()
+            .filter_map(|program| program.desktop_app().map(|app| (program, app)))
+    }
+
+    /// Those `launch` has on.
+    pub(crate) fn on(launch: &LaunchSettings) -> Vec<Self> {
+        Self::all()
+            .filter(|(program, _)| program.is_on(launch))
+            .map(|(_, app)| app)
+            .collect()
+    }
 }
 
 /// How well the catalog says a program is supported here.
@@ -245,6 +308,28 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// A program is an application exactly when its start is a choice, and an application's windows
+    /// are never also the game's.
+    #[test]
+    fn the_applications_are_the_programs_that_can_be_opened() {
+        let launch = LaunchSettings::default();
+        for program in ProgramName::ALL {
+            assert_eq!(
+                program.desktop_app().is_some(),
+                program.start(&launch).is_some(),
+                "{}",
+                program.key()
+            );
+            assert!(program.desktop_app().is_none() || program.game_window_title().is_none());
+        }
+        let identities: Vec<_> = DesktopApp::all().map(|(_, app)| app.identity).collect();
+        let mut unique = identities.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(identities.len(), unique.len());
+        assert!(identities.iter().all(|id| id.starts_with("apogee-")));
+    }
 
     /// Only ACT's start is a choice; it defaults to the game's, and only a program that is on starts.
     #[test]

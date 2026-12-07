@@ -106,8 +106,9 @@ pub struct CoreConfig {
     /// The desktop's data home, where the game's hidden desktop entry and icon go so its taskbar task
     /// carries the game's own icon. `None` leaves the desktop alone.
     pub desktop_dir: Option<PathBuf>,
-    /// The desktop's configuration home, where a KWin rule keeping ACT's overlays above the game goes.
-    /// `None` leaves the desktop's configuration alone.
+    /// The desktop's configuration home, where the KWin rules keeping the applications' overlays
+    /// above the game, and each application in a taskbar entry of its own, go. `None` leaves the
+    /// desktop's configuration alone.
     pub desktop_config_dir: Option<PathBuf>,
     /// The command line that opens an installed program into the running game, which a program's
     /// application-menu entry runs. `{program}` in an argument stands for the program's name and
@@ -1011,8 +1012,13 @@ impl Core {
         Ok(record)
     }
 
-    /// Switch `program` off for `profile`. Nothing is deleted: it is no longer installed, gated,
-    /// fetched or started, and its files stay in the prefix, so switching it back on is free.
+    /// Switch `program` off for `profile`. No file in the prefix is deleted: it is no longer
+    /// installed, gated, fetched or started, and its files, settings and logs stay where they are, so
+    /// switching it back on is free.
+    ///
+    /// For an application, what it added to the desktop goes with it once no profile has it on: its
+    /// menu entry and icon, and its window rule. The overlay rule goes too once no application is on
+    /// in any profile.
     ///
     /// # Errors
     /// [`CoreError::NoProfile`] if there is no such profile, or the store's own failure.
@@ -1024,19 +1030,35 @@ impl Core {
         let mut record = stored_profile(&self.store, profile)?;
         program.set(&mut record.launch, false);
         self.write_profile(&record)?;
-        // Its menu entry goes with it, unless another profile still installs it.
-        if program == crate::ProgramName::Act
-            && let Some(home) = &self.desktop_dir
-            && !self
-                .store
-                .list_profiles()?
-                .iter()
-                .any(|other| other.launch.act)
-            && let Err(error) = crate::launch::desktop::remove_act(home)
-        {
-            tracing::warn!(%error, "ACT's desktop entry was not removed");
+        if let Some(app) = program.desktop_app() {
+            let profiles = self.store.list_profiles()?;
+            if !profiles.iter().any(|other| program.is_on(&other.launch)) {
+                self.remove_from_desktop(&app, &profiles);
+            }
         }
         Ok(record)
+    }
+
+    /// Take `app`'s entry, icon and window rule off the desktop, with `profiles` as they now stand.
+    /// Best effort: a desktop that cannot be told keeps a stale entry, and nothing else is at stake.
+    fn remove_from_desktop(&self, app: &crate::program::DesktopApp, profiles: &[Profile]) {
+        if let Some(home) = &self.desktop_dir
+            && let Err(error) = crate::launch::desktop::remove_app(home, app)
+        {
+            tracing::warn!(%error, program = app.name, "the desktop entry was not removed");
+        }
+        let last = !profiles
+            .iter()
+            .any(|other| !crate::program::DesktopApp::on(&other.launch).is_empty());
+        if let Some(config) = &self.desktop_config_dir {
+            match crate::launch::kwin::remove(config, app, last) {
+                Ok(true) => crate::launch::kwin::reload(),
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(%error, program = app.name, "the window rule was not removed");
+                }
+            }
+        }
     }
 
     /// Set when `program` starts on `profile`: with every launch, or only when the user opens it into
@@ -2099,6 +2121,64 @@ mod tests {
             .disable_program(profile.id, crate::ProgramName::Xivalexander)
             .unwrap();
         assert!(!off.launch.xivalexander);
+    }
+
+    /// Switching an application off takes its menu entry, icon and window rules off the desktop, but
+    /// only once no profile has it on; the user's own rules are never touched.
+    #[test]
+    fn unticking_an_application_takes_it_off_the_desktop_once_no_profile_has_it() {
+        let dir = TempDir::new().unwrap();
+        let mut config = CoreConfig::with_base(dir.path());
+        let data = dir.path().join("data");
+        let conf = dir.path().join("conf");
+        config.desktop_dir = Some(data.clone());
+        config.desktop_config_dir = Some(conf.clone());
+        let core = Core::new(config).unwrap();
+        let account = Account::new("me", AccountKind::Standard);
+        core.save_account(&account).unwrap();
+        let profile = |name: &str| {
+            let profile = Profile::new(
+                name,
+                account.id,
+                "/games/ffxiv".into(),
+                crate::RunnerSelection::Unchosen,
+            );
+            core.save_profile(&profile).unwrap();
+            core.enable_program(
+                profile.id,
+                crate::ProgramName::Act,
+                crate::ProgramConsent::granted(),
+            )
+            .unwrap();
+            profile.id
+        };
+        let (main, alt) = (profile("Main"), profile("Alt"));
+
+        let act = crate::ProgramName::Act.desktop_app().unwrap();
+        let entry = data.join("applications/apogee-act.desktop");
+        let icon = data.join("icons/hicolor/256x256/apps/apogee-act.png");
+        for path in [&entry, &icon] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, b"x").unwrap();
+        }
+        std::fs::create_dir_all(&conf).unwrap();
+        std::fs::write(
+            conf.join("kwinrulesrc"),
+            "[General]\ncount=1\nrules=mine\n\n[mine]\nk=v\n",
+        )
+        .unwrap();
+        crate::launch::kwin::sync(&conf, "steam_app_apogee", &[act], &[]).unwrap();
+
+        core.disable_program(main, crate::ProgramName::Act).unwrap();
+        assert!(entry.exists(), "another profile still has ACT on");
+        let rules = std::fs::read_to_string(conf.join("kwinrulesrc")).unwrap();
+        assert!(rules.contains("[apogee-act]"));
+
+        core.disable_program(alt, crate::ProgramName::Act).unwrap();
+        assert!(!entry.exists() && !icon.exists());
+        let rules = std::fs::read_to_string(conf.join("kwinrulesrc")).unwrap();
+        assert!(!rules.contains("apogee-"), "{rules}");
+        assert!(rules.contains("count=1\nrules=mine\n") && rules.contains("[mine]\nk=v\n"));
     }
 
     /// The report names the companion programs a profile switches on and counts its own rows,
