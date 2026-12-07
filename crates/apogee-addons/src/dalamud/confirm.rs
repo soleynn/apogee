@@ -51,6 +51,8 @@ pub struct LoadEvidence {
     since: SystemTime,
     /// How long absence stays "not yet" before it is reported as such.
     window: Duration,
+    /// Text a file written since the launch began must hold, when a write alone proves nothing.
+    contains: Option<String>,
 }
 
 impl LoadEvidence {
@@ -62,7 +64,19 @@ impl LoadEvidence {
             path: path.into(),
             since,
             window: Duration::from_secs(90),
+            contains: None,
         }
+    }
+
+    /// Require `text` in a file written since the launch began, rather than any write at all.
+    ///
+    /// For a program that opens its log at start, before it is working, and appends to it. With a
+    /// directory as the path, any regular file directly inside it that was written since the launch
+    /// began and holds the text is the proof.
+    #[must_use]
+    pub fn containing(mut self, text: impl Into<String>) -> Self {
+        self.contains = Some(text.into());
+        self
     }
 
     /// Wait a different length of time.
@@ -129,16 +143,100 @@ impl LoadEvidence {
     /// filesystem with no modification time: each is the same answer to the only question being asked,
     /// and none of them is worth failing a launch over.
     fn written_since(&self) -> bool {
-        std::fs::metadata(&self.path)
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|written| written > self.since)
+        let Some(text) = &self.contains else {
+            return std::fs::metadata(&self.path)
+                .and_then(|meta| meta.modified())
+                .is_ok_and(|written| written > self.since);
+        };
+        let fresh = |path: &Path| {
+            std::fs::symlink_metadata(path).is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(|written| written > self.since)
+            })
+        };
+        let holds = |path: &Path| fresh(path) && tail_contains(path, text.as_bytes());
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|meta| meta.is_dir()) {
+            std::fs::read_dir(&self.path).is_ok_and(|entries| {
+                entries
+                    .filter_map(std::result::Result::ok)
+                    .any(|entry| holds(&entry.path()))
+            })
+        } else {
+            holds(&self.path)
+        }
     }
+}
+
+/// How much of the end of a log is searched: the proof is written by this session, so it is near the
+/// end, and a log grown over months is never read whole.
+const TAIL_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Whether the last [`TAIL_BYTES`] of `path` hold `needle`.
+fn tail_contains(path: &Path, needle: &[u8]) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let len = file.metadata().map_or(0, |meta| meta.len());
+    if file
+        .seek(SeekFrom::Start(len.saturating_sub(TAIL_BYTES)))
+        .is_err()
+    {
+        return false;
+    }
+    let mut tail = Vec::new();
+    if file.take(TAIL_BYTES).read_to_end(&mut tail).is_err() {
+        return false;
+    }
+    !needle.is_empty() && tail.windows(needle.len()).any(|window| window == needle)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    async fn report(evidence: LoadEvidence) -> AddonEvent {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        evidence
+            .within(Duration::from_millis(1))
+            .watch(CancellationToken::new(), AddonEvents::new(tx))
+            .await;
+        rx.try_recv().expect("a report")
+    }
+
+    /// A log the program opens at start is written whether or not it is working, so with required
+    /// text only a fresh regular file holding it counts: not a fresh file without it, and not a link.
+    #[tokio::test]
+    async fn required_text_is_what_makes_a_write_proof() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let since = SystemTime::now() - Duration::from_secs(60);
+        let logs = dir.path().join("logs");
+        std::fs::create_dir(&logs).expect("dir");
+        std::fs::write(logs.join("a.log"), b"253|header only\n").expect("write");
+        let watch = || LoadEvidence::new("act", &logs, since).containing("Successfully injected");
+        assert!(matches!(
+            report(watch()).await,
+            AddonEvent::NotConfirmed { .. }
+        ));
+
+        let elsewhere = dir.path().join("elsewhere.log");
+        std::fs::write(&elsewhere, b"Successfully injected\n").expect("write");
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&elsewhere, logs.join("b.log")).expect("link");
+            assert!(matches!(
+                report(watch()).await,
+                AddonEvent::NotConfirmed { .. }
+            ));
+        }
+
+        std::fs::write(
+            logs.join("c.log"),
+            b"251|DeucalionInjector: Successfully injected\n",
+        )
+        .expect("write");
+        assert!(matches!(report(watch()).await, AddonEvent::Loaded { .. }));
+    }
 
     /// A file written after the launch began is the proof, and it is reported under the name the caller
     /// gave rather than the file's.

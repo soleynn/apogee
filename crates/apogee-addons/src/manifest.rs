@@ -35,6 +35,7 @@
 //! # }
 //! ```
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use apogee_fetch::{DigestPin, HexPins};
@@ -467,6 +468,11 @@ pub struct Artifact {
     pub pin: DigestPin,
     /// How to unpack it, and which prefix of the archive to strip.
     pub archive: ArchiveLayout,
+    /// Archive members laid down under another name, each pair `(as packed, as placed)` relative to
+    /// the archive root after the strip. For a program whose first start renames a file it ships, so
+    /// the file is placed under the name it ends up with and the install is not seen as changed
+    /// afterwards. Only a program step may rename; a base verb's archive is laid down as packed.
+    pub renames: Vec<(PathBuf, PathBuf)>,
 }
 
 /// One injectable companion. Its bytes come from its own distribution, so there is no pin here.
@@ -514,6 +520,17 @@ pub enum VerbOp {
         artifact: Artifact,
         /// Where its files land, relative to the prefix's `C:`.
         into: ComponentPath,
+    },
+    /// Run one winetricks verb in the prefix, through the copy of winetricks the Proton runner ships.
+    ///
+    /// For a runtime a program needs that is no single archive, such as .NET Framework, whose
+    /// installers winetricks fetches from their vendor and checks against its own pinned digests. The
+    /// runner, and so the winetricks inside it, is itself pinned by the runner catalog. Only a program
+    /// step may carry one, and only alongside `verify` paths: what the prefix holds afterwards, not
+    /// the exit status alone, decides whether it is installed.
+    Winetricks {
+        /// The winetricks verb, such as `dotnet48`.
+        verb: String,
     },
 }
 
@@ -750,6 +767,13 @@ enum RawOp {
     Registry(RawRegistry),
     RegistryDelete(RawRegistryDelete),
     Files(RawFiles),
+    Winetricks(RawWinetricks),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawWinetricks {
+    verb: String,
 }
 
 #[derive(Deserialize)]
@@ -776,6 +800,8 @@ struct RawRegistry {
 #[derive(Deserialize)]
 struct RawFiles {
     url: String,
+    #[serde(default)]
+    rename: BTreeMap<String, String>,
     #[serde(default)]
     blake3: Option<String>,
     #[serde(default)]
@@ -979,6 +1005,26 @@ fn build_verb(raw: RawVerb) -> Result<Verb, ManifestError> {
 /// only a program row may use: a base verb is read by builds that do not know it.
 fn build_op(component: &str, raw: RawOp, rooted: bool) -> Result<VerbOp, ManifestError> {
     match raw {
+        RawOp::Winetricks(entry) => {
+            // Base verbs run on every prefix; an installer that large belongs to the program asking.
+            if !rooted {
+                return Err(unknown(
+                    component,
+                    "op",
+                    "winetricks outside a program step",
+                ));
+            }
+            let well_formed = !entry.verb.is_empty()
+                && entry.verb.len() <= 64
+                && entry
+                    .verb
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+            if !well_formed {
+                return Err(unknown(component, "winetricks verb", entry.verb));
+            }
+            Ok(VerbOp::Winetricks { verb: entry.verb })
+        }
         RawOp::Registry(entry) => {
             let value = match (entry.value_type.as_str(), entry.value) {
                 ("string", Some(value)) => RegistryValue::String(value),
@@ -1059,7 +1105,30 @@ fn build_artifact(component: &str, files: RawFiles) -> Result<Artifact, Manifest
             format: parse_format(component, &files.archive.format)?,
             strip_prefix: files.archive.strip_prefix,
         },
+        renames: files
+            .rename
+            .iter()
+            .map(|(from, to)| Ok((rename_path(component, from)?, rename_path(component, to)?)))
+            .collect::<Result<_, ManifestError>>()?,
     })
+}
+
+/// One side of an archive rename: a relative path that stays inside the archive's tree.
+fn rename_path(component: &str, raw: &str) -> Result<PathBuf, ManifestError> {
+    let parts =
+        crate::backup::confine::relative_parts(raw).map_err(|reason| ManifestError::BadPath {
+            component: component.to_owned(),
+            path: raw.to_owned(),
+            reason: reason.as_str(),
+        })?;
+    if parts.is_empty() {
+        return Err(ManifestError::BadPath {
+            component: component.to_owned(),
+            path: raw.to_owned(),
+            reason: "a rename names no file",
+        });
+    }
+    Ok(parts.iter().collect())
 }
 
 /// Map an archive-format string to a layout format.
@@ -1133,6 +1202,47 @@ mod tests {
     }
 
     /// The pinned artifact of the fixture's file-placing verb.
+    #[test]
+    fn an_archive_rename_stays_inside_the_tree() {
+        // Spliced in after `into`, whose literal carries no brace of its own.
+        let with = |rename: &str| {
+            manifest().replace(
+                r#""into": "apogee/placed""#,
+                &format!(r#""into": "apogee/placed", "rename": {rename}"#),
+            )
+        };
+        let ok = parse(&with(r#"{ "Plugins\\a.distrib.dll": "Plugins/a.dll" }"#)).expect("parse");
+        assert_eq!(
+            placed_artifact(&ok).renames,
+            vec![(
+                PathBuf::from("Plugins/a.distrib.dll"),
+                PathBuf::from("Plugins/a.dll")
+            )]
+        );
+        for hostile in [
+            r#"{ "a.dll": "../b.dll" }"#,
+            r#"{ "..\\..\\a.dll": "b.dll" }"#,
+            r#"{ "a.dll": "/etc/b" }"#,
+            r#"{ "a.dll": "C:\\b.dll" }"#,
+            r#"{ "a.dll": "" }"#,
+        ] {
+            assert!(
+                matches!(parse(&with(hostile)), Err(ManifestError::BadPath { .. })),
+                "{hostile}"
+            );
+        }
+    }
+
+    /// Every prefix runs base verbs, so an installer that large may only come with a program.
+    #[test]
+    fn a_base_verb_cannot_run_winetricks() {
+        let json = manifest().replace(
+            r#"{ "files": {"#,
+            r#"{ "winetricks": { "verb": "dotnet48" } }, { "files": {"#,
+        );
+        assert!(parse(&json).is_err());
+    }
+
     fn placed_artifact(parsed: &ComponentManifest) -> &Artifact {
         match parsed
             .verb("placed-files")

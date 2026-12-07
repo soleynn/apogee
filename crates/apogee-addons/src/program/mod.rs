@@ -219,7 +219,7 @@ pub struct PlannedProgram {
     args: Vec<String>,
     trigger: crate::Trigger,
     env: BTreeMap<String, String>,
-    evidence: Option<(PathBuf, Duration)>,
+    evidence: Option<(PathBuf, Duration, Option<String>)>,
 }
 
 /// The enabled programs that may start with this launch, decided before the game is spawned.
@@ -305,8 +305,12 @@ impl ProgramPlan {
         self.planned
             .iter()
             .filter_map(|program| {
-                let (path, window) = program.evidence.as_ref()?;
-                Some(LoadEvidence::new(&program.name, path, since).within(*window))
+                let (path, window, contains) = program.evidence.as_ref()?;
+                let evidence = LoadEvidence::new(&program.name, path, since).within(*window);
+                Some(match contains {
+                    Some(text) => evidence.containing(text),
+                    None => evidence,
+                })
             })
             .collect()
     }
@@ -524,6 +528,7 @@ fn gate(
         Some(evidence) => Some((
             drive_c.join(under_drive_c(prefix, &evidence.path, &row.name).map_err(unresolved)?),
             evidence.window,
+            evidence.contains.clone(),
         )),
         None => None,
     };
