@@ -102,10 +102,13 @@ pub struct UpdaterKey {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ProgramEvidence {
-    /// A file or directory the program writes once it is working. Only its modification time is read.
+    /// A file or directory the program writes once it is working.
     pub path: ComponentPath,
     /// How long absence stays "not yet".
     pub window: Duration,
+    /// Text the written file must hold, for a program that writes `path` before it is working (a log
+    /// it opens at start and appends to). Without it, any write since the launch began is the proof.
+    pub contains: Option<String>,
 }
 
 /// One install step of a program.
@@ -247,6 +250,8 @@ struct RawEvidence {
     path: String,
     #[serde(default)]
     window_s: Option<u64>,
+    #[serde(default)]
+    contains: Option<String>,
 }
 
 /// Read one row of the `programs` list, or say why it cannot be used.
@@ -436,6 +441,19 @@ fn build_step(raw: RawStep) -> Result<ProgramStep, ManifestError> {
         .iter()
         .map(|path| ComponentPath::parse_rooted(path, &raw.name))
         .collect::<Result<Vec<_>, _>>()?;
+    // An installer's exit status is not proof of an install, so a step that runs one must say which
+    // files show it worked.
+    if verify.is_empty()
+        && ops
+            .iter()
+            .any(|op| matches!(op, super::VerbOp::Winetricks { .. }))
+    {
+        return Err(unknown(
+            &raw.name,
+            "winetricks step",
+            "one with no verify paths",
+        ));
+    }
     Ok(ProgramStep {
         verb: Verb {
             name: raw.name,
@@ -522,9 +540,17 @@ fn build_evidence(component: &str, raw: &RawEvidence) -> Result<ProgramEvidence,
             format!("{window_s} seconds"),
         ));
     }
+    if let Some(needle) = &raw.contains
+        && (needle.is_empty()
+            || needle.len() > MAX_SHORT_FIELD
+            || needle.chars().any(char::is_control))
+    {
+        return Err(unknown(component, "evidence text", needle.as_str()));
+    }
     Ok(ProgramEvidence {
         path: ComponentPath::parse_rooted(&raw.path, component)?,
         window: Duration::from_secs(window_s),
+        contains: raw.contains.clone(),
     })
 }
 
@@ -578,6 +604,53 @@ pub(crate) mod tests {
             "programs": programs,
         });
         ComponentManifest::from_json_bytes(json.to_string().as_bytes()).expect("parses")
+    }
+
+    /// A winetricks step is a program's alone, names a plain verb, and must say which files prove it.
+    #[test]
+    fn a_winetricks_step_is_held_to_its_rules() {
+        let with = |step: serde_json::Value| {
+            let mut row = act_row("https://example.invalid/act.zip", PIN);
+            row["steps"].as_array_mut().unwrap().push(step);
+            with_programs(&[row])
+        };
+        let good = with(serde_json::json!({ "name": "act-dotnet", "reason": "r",
+            "verify": ["windows/Microsoft.NET/Framework64/v4.0.30319/clr.dll"],
+            "ops": [{ "winetricks": { "verb": "dotnet48" } }] }));
+        let act = good.program("act").expect("row");
+        assert!(matches!(
+            act.steps.last().unwrap().verb.ops.as_slice(),
+            [VerbOp::Winetricks { verb }] if verb == "dotnet48"
+        ));
+        for bad in [
+            serde_json::json!({ "name": "act-dotnet", "reason": "r",
+                "ops": [{ "winetricks": { "verb": "dotnet48" } }] }),
+            serde_json::json!({ "name": "act-dotnet", "reason": "r", "verify": ["a.dll"],
+                "ops": [{ "winetricks": { "verb": "dotnet48; rm -rf" } }] }),
+            serde_json::json!({ "name": "act-dotnet", "reason": "r", "verify": ["a.dll"],
+                "ops": [{ "winetricks": { "verb": "" } }] }),
+        ] {
+            assert!(with(bad.clone()).program("act").is_none(), "{bad}");
+        }
+    }
+
+    /// Evidence text is one plain line: empty, overlong or multi-line text refuses the row.
+    #[test]
+    fn evidence_text_is_one_short_line() {
+        let with = |contains: &str| {
+            let mut row = act_row("https://example.invalid/act.zip", PIN);
+            row["evidence"]["contains"] = contains.into();
+            with_programs(&[row])
+        };
+        let act = with("Deucalion connected");
+        let evidence = act.program("act").and_then(|row| row.evidence.as_ref());
+        assert_eq!(
+            evidence.and_then(|e| e.contains.as_deref()),
+            Some("Deucalion connected")
+        );
+        for bad in ["", "two\nlines", &"x".repeat(MAX_SHORT_FIELD + 1)] {
+            assert!(with(bad).program("act").is_none(), "{bad:?}");
+        }
     }
 
     /// Every field of a real-shaped row survives, with each path rooted where its token says.

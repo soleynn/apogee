@@ -52,6 +52,14 @@ pub(super) async fn install(
     cancel: &CancellationToken,
     events: &SetupEvents,
 ) -> Result<u64> {
+    if !artifact.renames.is_empty() {
+        return Err(AddonError::Unpack {
+            what: what.to_owned(),
+            source: Box::new(std::io::Error::other(
+                "only a program step may rename an archive member",
+            )),
+        });
+    }
     let cache = work.join(format!("{what}.archive"));
     let verified = download(fetcher, artifact, what, &cache, cancel, events).await?;
     let dest = &crate::program::walk_dirs(drive_c, into, true, what)?;
@@ -104,6 +112,7 @@ pub(super) async fn install_staged(
 
     let archive = verified.path().to_path_buf();
     let layout = artifact.archive.clone();
+    let renames = artifact.renames.clone();
     let (target, into, named, stage) = (
         dest.clone(),
         into.to_path_buf(),
@@ -115,6 +124,7 @@ pub(super) async fn install_staged(
         if entries == 0 {
             return Err(AddonError::EmptyArchive { what: named });
         }
+        apply_renames(&stage, &renames, &named)?;
         crate::program::record::place_staged(&stage, &target, &into, &named)
     })
     .await
@@ -131,6 +141,52 @@ pub(super) async fn install_staged(
         });
     }
     Ok(placed)
+}
+
+/// Rename staged archive members before anything is hashed or placed.
+///
+/// Each source must be a regular file in the staged tree (not a link) and each target must not
+/// exist yet, so a rename can neither reach outside staging nor quietly replace another member. A
+/// source the archive does not hold is an error: the row was written for an archive of another shape.
+///
+/// # Errors
+/// [`AddonError::Unpack`] naming the rename that could not be made.
+fn apply_renames(stage: &Path, renames: &[(PathBuf, PathBuf)], what: &str) -> Result<()> {
+    let refuse = |reason: String| AddonError::Unpack {
+        what: what.to_owned(),
+        source: Box::new(std::io::Error::other(reason)),
+    };
+    for (from, to) in renames {
+        let source = stage.join(from);
+        let target = stage.join(to);
+        if !std::fs::symlink_metadata(&source).is_ok_and(|meta| meta.is_file()) {
+            return Err(refuse(format!(
+                "{} is not a file in the archive",
+                from.display()
+            )));
+        }
+        if std::fs::symlink_metadata(&target).is_ok() {
+            return Err(refuse(format!(
+                "{} is already in the archive",
+                to.display()
+            )));
+        }
+        if let Some(parent) = to.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let mut dir = stage.to_path_buf();
+            for part in parent.components() {
+                dir.push(part);
+                match std::fs::symlink_metadata(&dir) {
+                    Ok(meta) if meta.is_dir() => {}
+                    Ok(_) => return Err(refuse(format!("{} is not a directory", dir.display()))),
+                    Err(_) => std::fs::create_dir(&dir)
+                        .map_err(|e| refuse(format!("{}: {e}", dir.display())))?,
+                }
+            }
+        }
+        std::fs::rename(&source, &target)
+            .map_err(|e| refuse(format!("{} -> {}: {e}", from.display(), to.display())))?;
+    }
+    Ok(())
 }
 
 /// Extract on a blocking thread. Split out so the non-Linux build has somewhere to say no: the
@@ -262,5 +318,61 @@ const LEGACY_WORK_DIR: &str = ".apogee-component-work";
 pub(super) async fn clear_work_dirs(root: &Path) {
     for name in [WORK_DIR, LEGACY_WORK_DIR] {
         let _ = tokio::fs::remove_dir_all(root.join(name)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stage() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("Plugins")).unwrap();
+        std::fs::write(dir.path().join("Plugins/a.distrib.dll"), "a").unwrap();
+        std::fs::write(dir.path().join("b.dll"), "b").unwrap();
+        dir
+    }
+
+    fn pair(from: &str, to: &str) -> Vec<(PathBuf, PathBuf)> {
+        vec![(PathBuf::from(from), PathBuf::from(to))]
+    }
+
+    #[test]
+    fn a_member_is_placed_under_its_final_name() {
+        let dir = stage();
+        apply_renames(
+            dir.path(),
+            &pair("Plugins/a.distrib.dll", "Plugins/a.dll"),
+            "t",
+        )
+        .unwrap();
+        assert!(!dir.path().join("Plugins/a.distrib.dll").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("Plugins/a.dll")).unwrap(),
+            "a"
+        );
+        // A target in a directory the archive did not have is made for it.
+        apply_renames(dir.path(), &pair("b.dll", "new/deeper/b.dll"), "t").unwrap();
+        assert!(dir.path().join("new/deeper/b.dll").is_file());
+    }
+
+    #[test]
+    fn a_rename_that_does_not_fit_the_archive_is_refused() {
+        let dir = stage();
+        // A source the archive does not hold, and a target that would replace another member.
+        assert!(apply_renames(dir.path(), &pair("missing.dll", "x.dll"), "t").is_err());
+        assert!(apply_renames(dir.path(), &pair("b.dll", "Plugins/a.distrib.dll"), "t").is_err());
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("b.dll")).unwrap(),
+            "b"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_is_never_a_rename_source() {
+        let dir = stage();
+        std::os::unix::fs::symlink("/etc/hostname", dir.path().join("link.dll")).unwrap();
+        assert!(apply_renames(dir.path(), &pair("link.dll", "x.dll"), "t").is_err());
     }
 }

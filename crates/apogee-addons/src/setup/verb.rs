@@ -128,7 +128,8 @@ fn undone(prefix: &Prefix, op: &VerbOp) -> Option<String> {
                 |name| format!("{}\\{name} is back in the registry", delete.key),
             )
         }),
-        VerbOp::Files { .. } => None,
+        // Both decided by the verb's `verify` paths, above.
+        VerbOp::Files { .. } | VerbOp::Winetricks { .. } => None,
     }
 }
 
@@ -159,6 +160,29 @@ async fn run_op(
             .await
             .map(|()| Vec::new())
             .map_err(|source| failed(Box::new(source))),
+        VerbOp::Winetricks { verb: name } => {
+            if prefix.runner().kind() != apogee_runtime::RunnerKind::ProtonUmu {
+                return Err(failed(
+                    "winetricks runs through a Proton runner, and this prefix has none".into(),
+                ));
+            }
+            let program = apogee_runtime::ProgramInPrefix::new(
+                "winetricks",
+                vec!["-q".to_owned(), name.clone()],
+            )
+            // .NET Framework alone takes minutes under wine on a fast machine.
+            .timeout(std::time::Duration::from_secs(30 * 60));
+            let run = runtime
+                .run_in_prefix(prefix, &program, cancel)
+                .await
+                .map_err(|source| failed(Box::new(source)))?;
+            if !run.ok() {
+                return Err(failed(
+                    format!("winetricks {name} exited with {:?}", run.code).into(),
+                ));
+            }
+            Ok(Vec::new())
+        }
         VerbOp::Files {
             artifact: art,
             into,
