@@ -371,12 +371,14 @@ impl Runtime {
             .unwrap_or_else(|| self.inner.paths.runners.join(".tools"))
     }
 
-    /// The resolved `umu-run` for a Proton runner, or `None` for plain wine, which needs no umu.
-    fn umu_for(&self, kind: RunnerKind) -> Option<PathBuf> {
+    /// How this host runs `umu-run` for a Proton runner, or the tool that keeps it from running.
+    ///
+    /// Plain wine needs no umu, so for it this is never consulted and resolves nothing.
+    fn umu_for(&self, kind: RunnerKind) -> Result<spawn::Launcher, HostTool> {
         if kind == RunnerKind::ProtonUmu {
             spawn::resolve_umu(&self.tools_dir())
         } else {
-            None
+            Err(HostTool::Umu)
         }
     }
 
@@ -539,7 +541,14 @@ impl Runtime {
             runner.version.clone(),
         );
         let umu = self.umu_for(runner.kind);
-        lifecycle::ensure_ready(handle, prefix_dir, umu.as_deref(), cancel, progress).await
+        lifecycle::ensure_ready(
+            handle,
+            prefix_dir,
+            umu.as_ref().map_err(|tool| *tool),
+            cancel,
+            progress,
+        )
+        .await
     }
 
     /// Ensure a supporting tool such as `umu-launcher` is installed, returning its directory.
@@ -585,7 +594,14 @@ impl Runtime {
         }
         let handle = crate::plan::RunnerHandle::new(runner_dir.to_path_buf(), kind, name, "custom");
         let umu = self.umu_for(kind);
-        lifecycle::ensure_ready(handle, prefix_dir, umu.as_deref(), cancel, progress).await
+        lifecycle::ensure_ready(
+            handle,
+            prefix_dir,
+            umu.as_ref().map_err(|tool| *tool),
+            cancel,
+            progress,
+        )
+        .await
     }
 
     /// Diagnose a prefix against its own record, the wine skeleton and what `wants` asked of it,
@@ -628,7 +644,15 @@ impl Runtime {
         progress: &Progress,
     ) -> Result<PrefixHealth, RuntimeError> {
         let umu = self.umu_for(prefix.runner().kind());
-        lifecycle::repair(prefix, issues, wants, umu.as_deref(), cancel, progress).await
+        lifecycle::repair(
+            prefix,
+            issues,
+            wants,
+            umu.as_ref().map_err(|tool| *tool),
+            cancel,
+            progress,
+        )
+        .await
     }
 
     /// Destructively recreate a prefix: delete it and reinitialize from scratch.
@@ -646,7 +670,7 @@ impl Runtime {
         progress: &Progress,
     ) -> Result<Prefix, RuntimeError> {
         let umu = self.umu_for(prefix.runner().kind());
-        lifecycle::recreate(prefix, umu.as_deref(), cancel, progress).await
+        lifecycle::recreate(prefix, umu.as_ref().map_err(|tool| *tool), cancel, progress).await
     }
 
     /// Install `dxvk` into `prefix`, placing its DLLs in `system32` and `syswow64` and recording it
@@ -694,12 +718,12 @@ impl Runtime {
             reason: "launch plan has no prefix",
         })?;
         let runner_name = prefix.runner().name().to_owned();
-        let umu = if prefix.runner().kind() == RunnerKind::ProtonUmu {
-            spawn::resolve_umu(&self.tools_dir())
-        } else {
-            None
-        };
-        let mut command = spawn::build_command(&plan, umu.as_deref(), &self.inner.confinement)?;
+        let umu = self.umu_for(prefix.runner().kind());
+        let mut command = spawn::build_command(
+            &plan,
+            umu.as_ref().map_err(|tool| *tool),
+            &self.inner.confinement,
+        )?;
 
         progress.emit(RuntimeEvent::Spawning {
             runner: runner_name.clone(),
@@ -762,7 +786,7 @@ impl Runtime {
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<PrefixRun, RuntimeError> {
         let umu = self.umu_for(prefix.runner().kind());
-        exec::run(prefix, program, umu.as_deref(), cancel).await
+        exec::run(prefix, program, umu.as_ref().map_err(|tool| *tool), cancel).await
     }
 
     /// Write one registry value inside `prefix`.
@@ -871,12 +895,8 @@ impl Runtime {
     /// [`RuntimeError::MissingHostTool`] if the runner has no resolvable launcher, or
     /// [`RuntimeError::Spawn`] if the stop could not be started.
     pub async fn kill_prefix(&self, prefix: &Prefix) -> Result<(), RuntimeError> {
-        let umu = if prefix.runner().kind() == RunnerKind::ProtonUmu {
-            spawn::resolve_umu(&self.tools_dir())
-        } else {
-            None
-        };
-        spawn::kill_prefix(prefix, umu).await
+        let umu = self.umu_for(prefix.runner().kind());
+        spawn::kill_prefix(prefix, umu.as_ref().map_err(|tool| *tool)).await
     }
 }
 

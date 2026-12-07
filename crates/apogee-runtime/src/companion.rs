@@ -315,8 +315,7 @@ fn compose(
 ) -> Result<Command, RuntimeError> {
     if let Some(prefix) = spec.prefix.as_ref() {
         let umu = resolve_umu(tools_dir);
-        let launcher = prefix_launcher(prefix, umu.as_deref())?;
-        let mut command = Command::new(launcher);
+        let mut command = prefix_launcher(prefix, umu.as_ref().map_err(|tool| *tool))?.command();
         command.arg(&spec.program);
         prefix_env(&mut command, prefix);
         inline_tail(&mut command, spec);

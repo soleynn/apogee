@@ -18,21 +18,17 @@ use std::time::Duration;
 // Composing and describing a run is pure, so it compiles anywhere; performing one needs the spawn
 // path, which is Linux-only like the rest of the runner surface.
 #[cfg(target_os = "linux")]
-use std::path::Path;
-#[cfg(target_os = "linux")]
 use std::process::Stdio;
 
-#[cfg(target_os = "linux")]
-use tokio::process::Command;
 #[cfg(target_os = "linux")]
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
-use crate::error::RuntimeError;
+use crate::error::{HostTool, RuntimeError};
 #[cfg(target_os = "linux")]
 use crate::plan::Prefix;
 #[cfg(target_os = "linux")]
-use crate::spawn::{prefix_env, prefix_launcher};
+use crate::spawn::{Launcher, prefix_env, prefix_launcher};
 
 /// How long a setup program runs before it is treated as hung. A registry write is milliseconds; the
 /// budget is sized for an installer that unpacks, and a caller with a slower one sets its own.
@@ -214,11 +210,10 @@ fn completed(
 pub(crate) async fn run(
     prefix: &Prefix,
     program: &ProgramInPrefix,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     cancel: &CancellationToken,
 ) -> Result<PrefixRun, RuntimeError> {
-    let launcher = prefix_launcher(prefix, umu)?;
-    let mut command = Command::new(launcher);
+    let mut command = prefix_launcher(prefix, umu)?.command();
     command.arg(&program.program);
     command.args(&program.args);
     prefix_env(&mut command, prefix);
@@ -272,6 +267,8 @@ pub(crate) async fn run(
 #[cfg(target_os = "linux")]
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
     use crate::shim::scripted_prefix;
 
@@ -289,9 +286,14 @@ mod tests {
                 "one two".into(),
             ],
         );
-        let run = run(&prefix, &program, None, &CancellationToken::new())
-            .await
-            .expect("run");
+        let run = run(
+            &prefix,
+            &program,
+            Err(HostTool::Umu),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect("run");
 
         assert!(run.ok());
         assert_eq!(
@@ -314,7 +316,7 @@ mod tests {
         let run = run(
             &prefix,
             &ProgramInPrefix::new("reg", Vec::new()).working_dir(&elsewhere),
-            None,
+            Err(HostTool::Umu),
             &CancellationToken::new(),
         )
         .await
@@ -336,7 +338,7 @@ mod tests {
         let run = run(
             &prefix,
             &ProgramInPrefix::new("reg", Vec::new()),
-            None,
+            Err(HostTool::Umu),
             &CancellationToken::new(),
         )
         .await
@@ -405,7 +407,7 @@ mod tests {
         let stopped = run(
             &prefix,
             &ProgramInPrefix::new("cmd", Vec::new()),
-            None,
+            Err(HostTool::Umu),
             &cancel,
         )
         .await
@@ -415,7 +417,7 @@ mod tests {
         let overran = run(
             &prefix,
             &ProgramInPrefix::new("cmd", Vec::new()).timeout(Duration::from_millis(100)),
-            None,
+            Err(HostTool::Umu),
             &CancellationToken::new(),
         )
         .await
@@ -479,9 +481,14 @@ mod tests {
             ProgramInPrefix::new("cmd", Vec::new()).timeout(Duration::from_millis(300)),
             &pid_file,
         );
-        let err = run(&prefix, &program, None, &CancellationToken::new())
-            .await
-            .expect_err("must not wait 30 seconds");
+        let err = run(
+            &prefix,
+            &program,
+            Err(HostTool::Umu),
+            &CancellationToken::new(),
+        )
+        .await
+        .expect_err("must not wait 30 seconds");
 
         assert!(matches!(
             err,
@@ -506,7 +513,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(300)).await;
             signal.cancel();
         });
-        let err = run(&prefix, &program, None, &cancel)
+        let err = run(&prefix, &program, Err(HostTool::Umu), &cancel)
             .await
             .expect_err("cancelled");
 
@@ -539,7 +546,7 @@ mod tests {
         for _ in 0..8 {
             let cancel = CancellationToken::new();
             let program = ProgramInPrefix::new("cmd", Vec::new());
-            let running = run(&prefix, &program, None, &cancel);
+            let running = run(&prefix, &program, Err(HostTool::Umu), &cancel);
             tokio::pin!(running);
             // Enough to spawn and register, not enough to finish. A pass that somehow did finish is
             // not a tie and proves nothing either way.

@@ -25,12 +25,12 @@ use tokio_util::sync::CancellationToken;
 use crate::catalog::RunnerKind;
 use crate::dosdevices::resolve_drive_target;
 use crate::error::{
-    HealthIssue, PrefixHealth, PrefixWants, RuntimeError, SetupStep, StepCancelled,
+    HealthIssue, HostTool, PrefixHealth, PrefixWants, RuntimeError, SetupStep, StepCancelled,
 };
 use crate::metadata::{PrefixMetadata, RunnerRef, SetupRecord};
 use crate::plan::{Prefix, RunnerHandle};
 use crate::progress::{Progress, RuntimeEvent};
-use crate::spawn::{DEFAULT_GAMEID, find_wine};
+use crate::spawn::{DEFAULT_GAMEID, Launcher, find_wine};
 
 /// Cap on a single `wineboot` run. A fresh prefix on a loaded machine can take tens of seconds; past
 /// this it is treated as hung and killed.
@@ -61,7 +61,7 @@ const REGISTRY_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 pub(crate) async fn ensure_ready(
     runner: RunnerHandle,
     prefix_dir: &Path,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     cancel: &CancellationToken,
     progress: &Progress,
 ) -> Result<Prefix, RuntimeError> {
@@ -113,7 +113,7 @@ fn is_initialized(prefix: &Prefix) -> Result<bool, RuntimeError> {
 /// [`RuntimeError::Io`] or [`RuntimeError::PrefixJson`] if the record cannot be written.
 async fn initialize(
     prefix: &Prefix,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     cancel: &CancellationToken,
     progress: &Progress,
 ) -> Result<(), RuntimeError> {
@@ -231,7 +231,7 @@ pub(crate) async fn repair(
     prefix: &Prefix,
     issues: &[HealthIssue],
     wants: &PrefixWants,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     cancel: &CancellationToken,
     progress: &Progress,
 ) -> Result<PrefixHealth, RuntimeError> {
@@ -290,7 +290,7 @@ pub(crate) async fn repair(
 /// [`RuntimeError::Io`] if the directory cannot be removed, then whatever [`ensure_ready`] raises.
 pub(crate) async fn recreate(
     prefix: &Prefix,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     cancel: &CancellationToken,
     progress: &Progress,
 ) -> Result<Prefix, RuntimeError> {
@@ -326,7 +326,7 @@ pub(crate) async fn recreate(
 /// [`RuntimeError::is_cancellation`] reads.
 async fn run_wineboot(
     prefix: &Prefix,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     fresh: bool,
     cancel: &CancellationToken,
 ) -> Result<(), RuntimeError> {
@@ -384,20 +384,19 @@ async fn run_wineboot(
 ///
 /// # Errors
 ///
-/// [`RuntimeError::MissingHostTool`] if a Proton runner was given no `umu-run`, or a wine runner has
+/// [`RuntimeError::MissingHostTool`] if a Proton runner has no usable `umu-run`, or a wine runner has
 /// no `wine` binary under its directory.
 fn wineboot_command(
     prefix: &Prefix,
-    umu: Option<&Path>,
+    umu: Result<&Launcher, HostTool>,
     fresh: bool,
 ) -> Result<Command, RuntimeError> {
     let runner = prefix.runner();
     let mut command = match runner.kind() {
         RunnerKind::ProtonUmu => {
-            let umu = umu.ok_or(RuntimeError::MissingHostTool {
-                tool: crate::error::HostTool::Umu,
-            })?;
-            let mut command = Command::new(umu);
+            let mut command = umu
+                .map_err(|tool| RuntimeError::MissingHostTool { tool })?
+                .command();
             command.env("GAMEID", DEFAULT_GAMEID);
             command.env("PROTONPATH", runner.dir());
             // umu relocates the live prefix under `<WINEPREFIX>/pfx` itself.
@@ -406,7 +405,7 @@ fn wineboot_command(
         }
         RunnerKind::Wine | RunnerKind::Custom => {
             let wine = find_wine(runner.dir()).ok_or(RuntimeError::MissingHostTool {
-                tool: crate::error::HostTool::Wine,
+                tool: HostTool::Wine,
             })?;
             let mut command = Command::new(wine);
             command.env("WINEPREFIX", prefix.path());
@@ -572,10 +571,10 @@ mod tests {
             "11-1",
         );
         let prefix = Prefix::new(root.to_path_buf(), handle);
-        let umu = PathBuf::from("/usr/bin/umu-run");
+        let umu = Launcher::plain(PathBuf::from("/usr/bin/umu-run"));
 
         for (fresh, verb) in [(true, "-i"), (false, "-u")] {
-            let command = wineboot_command(&prefix, Some(&umu), fresh).expect("command");
+            let command = wineboot_command(&prefix, Ok(&umu), fresh).expect("command");
             let args: Vec<_> = command.as_std().get_args().collect();
             assert_eq!(args, ["wineboot", verb], "fresh = {fresh}");
         }
@@ -590,7 +589,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let err = run_wineboot(&prefix, None, true, &cancel)
+        let err = run_wineboot(&prefix, Err(HostTool::Umu), true, &cancel)
             .await
             .expect_err("a prefix init that was stopped did not finish");
         assert!(err.is_cancellation(), "{err:?}");
@@ -603,7 +602,7 @@ mod tests {
     async fn a_prefix_init_that_failed_is_not_a_cancellation() {
         let (_dir, prefix) = scripted_runner("exit 1");
 
-        let err = run_wineboot(&prefix, None, true, &CancellationToken::new())
+        let err = run_wineboot(&prefix, Err(HostTool::Umu), true, &CancellationToken::new())
             .await
             .expect_err("a wineboot that exits non-zero failed the init");
         assert!(!err.is_cancellation(), "{err:?}");
@@ -646,7 +645,7 @@ mod tests {
             &prefix,
             &health.issues,
             &PrefixWants::default(),
-            None,
+            Err(HostTool::Umu),
             &CancellationToken::new(),
             &Progress::none(),
         )
