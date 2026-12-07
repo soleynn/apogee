@@ -25,12 +25,14 @@ use std::path::Path;
 use crate::program::DesktopApp;
 
 /// The overlay rule's group, which is also its entry in `[General] rules`.
-const OVERLAYS: &str = "apogee-overlays";
+fn overlays() -> &'static str {
+    "apogee-overlays"
+}
 
 /// Every group this launcher may have written: the overlay rule and one per application. Groups of
 /// an application no longer known are still ours to take away.
 fn owned(group: &str) -> bool {
-    group == OVERLAYS || DesktopApp::all().any(|(_, app)| app.identity == group)
+    group == overlays() || DesktopApp::all().any(|(_, app)| app.identity == group)
 }
 
 /// `text` with every character a PCRE pattern gives a meaning escaped.
@@ -63,7 +65,7 @@ fn rules(class: &str, apps: &[DesktopApp], game_titles: &[&str]) -> Vec<(String,
         )
         .collect();
     let mut out = vec![(
-        OVERLAYS.to_owned(),
+        overlays().to_owned(),
         format!(
             "Description=Apogee: overlays above the game\n\
              wmclass={class}\nwmclassmatch=1\n\
@@ -113,7 +115,7 @@ pub(crate) fn sync(
 pub(crate) fn remove(config_home: &Path, app: &DesktopApp, last: bool) -> std::io::Result<bool> {
     rewrite(config_home, |current| {
         merged(current, &[], |group| {
-            group == app.identity || (last && group == OVERLAYS)
+            group == app.identity || (last && group == overlays())
         })
     })
 }
