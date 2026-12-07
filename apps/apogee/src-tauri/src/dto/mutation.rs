@@ -4,8 +4,8 @@ use std::net::IpAddr;
 
 use apogee_core::{
     AccountKind, Deviation, Gamescope, GpuSelect, Hud, LaunchSettings, ListenerSettings,
-    ListenerSources, ProfileRemoval, Region, RunnerSelection, Secret, SecretBackend, SecretKind,
-    SecretSweep, Settings, StableCode, SyncChoice, Uuid,
+    ListenerSources, ProfileRemoval, ProgramStart, Region, RunnerSelection, Secret, SecretBackend,
+    SecretKind, SecretSweep, Settings, StableCode, SyncChoice, Uuid,
 };
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
@@ -118,6 +118,24 @@ struct LaunchSettingsInputDto {
     dalamud: bool,
     xivalexander: bool,
     act: bool,
+    act_start: ProgramStartInputDto,
+}
+
+#[derive(Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export, export_to = "ProgramStartInput.ts")]
+enum ProgramStartInputDto {
+    WithGame,
+    WhenOpened,
+}
+
+impl ProgramStartInputDto {
+    const fn into_core(self) -> ProgramStart {
+        match self {
+            Self::WithGame => ProgramStart::WithGame,
+            Self::WhenOpened => ProgramStart::WhenOpened,
+        }
+    }
 }
 
 impl LaunchSettingsInputDto {
@@ -140,6 +158,7 @@ impl LaunchSettingsInputDto {
             dalamud: self.dalamud,
             xivalexander: self.xivalexander,
             act: self.act,
+            act_start: self.act_start.into_core(),
         }
     }
 }

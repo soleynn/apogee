@@ -5,7 +5,7 @@ use std::net::IpAddr;
 use apogee_core::{
     Account, AccountKind, Defaults, ExternalAddon, ExternalAddonProblem, Gamescope, GpuSelect, Hud,
     LaunchSettings, ListenerSettings, ListenerSources, OtpDelivery, PrefixSelection, Profile,
-    Region, RunIn, RunnerSelection, SecretBackend, Settings, SyncChoice, Trigger,
+    ProgramStart, Region, RunIn, RunnerSelection, SecretBackend, Settings, SyncChoice, Trigger,
 };
 use serde::Serialize;
 use ts_rs::TS;
@@ -187,6 +187,26 @@ pub(crate) struct LaunchSettingsDto {
     dalamud: bool,
     xivalexander: bool,
     act: bool,
+    act_start: ProgramStartDto,
+}
+
+/// When an installed program starts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ProgramStartDto {
+    WithGame,
+    WhenOpened,
+    Unknown,
+}
+
+impl From<ProgramStart> for ProgramStartDto {
+    fn from(start: ProgramStart) -> Self {
+        match start {
+            ProgramStart::WithGame => Self::WithGame,
+            ProgramStart::WhenOpened => Self::WhenOpened,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 impl From<&LaunchSettings> for LaunchSettingsDto {
@@ -212,6 +232,7 @@ impl From<&LaunchSettings> for LaunchSettingsDto {
             dalamud: launch.dalamud,
             xivalexander: launch.xivalexander,
             act: launch.act,
+            act_start: ProgramStartDto::from(launch.act_start),
         }
     }
 }

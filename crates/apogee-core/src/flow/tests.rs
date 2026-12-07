@@ -241,6 +241,7 @@ fn context_with_otp(
         prefixes_dir: h.prefixes.path().to_path_buf(),
         desktop_dir: None,
         desktop_config_dir: None,
+        program_opener: None,
         backups_dir: h.backups.path().to_path_buf(),
         frontier: crate::frontier::FrontierAssets::new(
             apogee_fetch::Fetcher::builder().build().unwrap(),
@@ -4864,4 +4865,78 @@ async fn a_companion_on_a_keyring_account_is_narrated_before_the_launch(
             .unwrap();
         assert!(notice < preparing);
     }
+}
+
+/// ACT installed to be opened later is installed by the launch but not started with it, and the
+/// game's session is still started joinable, since opening ACT later joins it.
+#[tokio::test]
+async fn act_installed_to_open_later_is_installed_not_started_and_the_session_is_joinable() {
+    let h = harness_customized(false, |profile| {
+        profile.launch.act = true;
+        profile.launch.act_start = crate::ProgramStart::WhenOpened;
+    });
+    let launch =
+        Arc::new(FakeLaunchBackend::exiting().on_runner(apogee_runtime::RunnerKind::ProtonUmu));
+    let addons = Arc::new(FakeAddons::new());
+
+    let events = run(
+        program_launch(&h, launch.clone(), addons.clone()),
+        play_no_otp(h.profile),
+    )
+    .await;
+
+    assert!(errors(&events).is_empty(), "{:?}", errors(&events));
+    assert!(addons.calls().contains(&AddonCall::ProgramsRequested {
+        programs: vec!["act".to_owned()],
+        game_version: GAME_VERSION.to_owned(),
+    }));
+    assert!(addons.started_programs().is_empty());
+    let plan = launch.last_plan().unwrap();
+    assert_eq!(
+        plan.env().get("UMU_CONTAINER_NSENTER").map(String::as_str),
+        Some("1")
+    );
+}
+
+/// Opening a program refuses, before touching anything, one whose start is not a choice and one the
+/// profile does not install.
+#[tokio::test]
+async fn opening_a_program_refuses_what_cannot_be_opened() {
+    let plain = |h: &Harness| {
+        program_launch(
+            h,
+            Arc::new(FakeLaunchBackend::exiting()),
+            Arc::new(FakeAddons::new()),
+        )
+    };
+    let off = harness(false);
+    let events = run(
+        plain(&off),
+        Command::OpenProgram {
+            profile: off.profile,
+            program: crate::ProgramName::Act,
+        },
+    )
+    .await;
+    assert!(
+        errors(&events)
+            .iter()
+            .any(|e| e.contains("does not install act")),
+        "{events:?}"
+    );
+
+    let events = run(
+        plain(&off),
+        Command::OpenProgram {
+            profile: off.profile,
+            program: crate::ProgramName::Dalamud,
+        },
+    )
+    .await;
+    assert!(
+        errors(&events)
+            .iter()
+            .any(|e| e.contains("starts only with the game")),
+        "{events:?}"
+    );
 }

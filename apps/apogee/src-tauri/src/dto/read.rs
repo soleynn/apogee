@@ -54,6 +54,8 @@ impl ProgramNameDto {
 pub(crate) struct ProgramSettingDto {
     program: ProgramNameDto,
     enabled: bool,
+    /// When it starts, for a program whose start is the user's choice.
+    start: Option<crate::dto::store::ProgramStartDto>,
     row: Option<ProgramRowDto>,
 }
 
@@ -62,6 +64,7 @@ impl From<&ProgramSetting> for ProgramSettingDto {
         Self {
             program: ProgramNameDto::from(setting.program),
             enabled: setting.enabled,
+            start: setting.start.map(crate::dto::store::ProgramStartDto::from),
             row: setting.row.as_ref().map(ProgramRowDto::from),
         }
     }

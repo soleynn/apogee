@@ -147,6 +147,15 @@ impl AddonEvents {
         Self { tx: Some(tx) }
     }
 
+    /// Report that `program` was not started because it is already running as `pid`, for a caller
+    /// that found it some way of its own before asking for a start.
+    pub fn already_running(&self, program: &std::path::Path, pid: i32) {
+        self.emit(AddonEvent::AlreadyRunning {
+            program: program.to_path_buf(),
+            pid,
+        });
+    }
+
     /// Report one event. A closed receiver is not an error: nothing here should fail because a
     /// listener went away.
     pub fn emit(&self, event: AddonEvent) {

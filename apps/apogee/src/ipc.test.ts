@@ -505,6 +505,7 @@ describe('direct core mutations', () => {
         dalamud: false,
         xivalexander: false,
         act: false,
+        actStart: 'withGame' as const,
       },
     };
     const settings = {

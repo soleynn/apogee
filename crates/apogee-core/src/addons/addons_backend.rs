@@ -6,7 +6,7 @@
 
 use apogee_addons::{
     AddonError, AddonEvents, AddonReport, AddonSession, Addons, DalamudConfig, ExternalAddon,
-    GameContext, Injectable, LoadEvidence, Outcome, RunIn, SetupEvent, SetupEvents,
+    GameContext, Injectable, LoadEvidence, Outcome, RunIn, SetupEvent, SetupEvents, Trigger,
     VerifiedManifest,
 };
 use std::collections::BTreeMap;
@@ -19,7 +19,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{AddonBackend, AddonLifecycle, GatedPrograms, LaunchPrograms, PreparedAddons};
+use super::{AddonBackend, AddonLifecycle, GatedPrograms, LaunchPrograms, Opened, PreparedAddons};
 use crate::command::Event;
 use crate::error::CoreError;
 
@@ -72,13 +72,13 @@ impl AddonBackend for AddonsBackend {
             }
             None => None,
         };
-        let programs = if request.programs.is_empty() {
+        let programs = if request.starting.is_empty() {
             GatedPrograms::default()
         } else {
             self.gate(
                 manifest,
                 prefix,
-                request.programs,
+                request.starting,
                 request.game_version,
                 &setup,
             )
@@ -244,6 +244,94 @@ impl AddonBackend for AddonsBackend {
             watches,
             relay,
         })
+    }
+    async fn open(
+        &self,
+        game_pid: i32,
+        prefix: Prefix,
+        shared_env: BTreeMap<String, String>,
+        program: String,
+        game_version: String,
+        cancel: &CancellationToken,
+        events: &UnboundedSender<Event>,
+    ) -> Opened {
+        let (setup, setup_relay) = relay_setup(events);
+        let gated = match self.catalog_manifest(cancel, &setup).await {
+            Some(manifest) => Some(
+                self.gate(
+                    manifest,
+                    prefix.clone(),
+                    vec![program],
+                    game_version,
+                    &setup,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        finish(setup, setup_relay).await;
+        let Some((Some(plan), evidence)) = gated.map(GatedPrograms::into_parts) else {
+            return Opened::NotStarted;
+        };
+        if plan.planned().is_empty() {
+            return Opened::NotStarted;
+        }
+        let game = match GameContext::in_prefix(game_pid, &prefix) {
+            Ok(game) => game.with_launch_env(shared_env),
+            Err(err) => {
+                let _ = events.send(Event::Error(CoreError::Addons(err)));
+                return Opened::NotStarted;
+            }
+        };
+        if let Err(err) = self.addons.grant_game_access(&plan, &game, cancel).await {
+            report_program_failure(events, &err);
+        }
+        let list: Vec<ExternalAddon> = match plan.companions(&game) {
+            Ok(list) => list
+                .into_iter()
+                .map(|addon| {
+                    addon.with_trigger(Trigger::WithGame {
+                        keep_after_close: true,
+                    })
+                })
+                .collect(),
+            Err(err) => {
+                report_program_failure(events, &err);
+                return Opened::NotStarted;
+            }
+        };
+        let (addon_events, relay) = relay(events);
+        // Looked for in the game's own session first: the search a start makes reads each process's
+        // prefix from its environment, which a launcher inside another namespace cannot read.
+        #[cfg(target_os = "linux")]
+        if let Some((addon, pid)) = list.iter().find_map(|addon| {
+            crate::launch::leftover::session_runs(prefix.path(), &prefix.drive_c(), addon.program())
+                .map(|pid| (addon, pid))
+        }) {
+            addon_events.already_running(addon.program(), pid);
+            drop(addon_events);
+            let _ = relay.await;
+            return Opened::AlreadyRunning;
+        }
+        let session = self
+            .addons
+            .start_external(&list, &game, &addon_events)
+            .await;
+        let opened = match session.report().outcomes.first().map(|o| &o.outcome) {
+            Some(Outcome::Started { .. }) => Opened::Started,
+            Some(Outcome::AlreadyRunning { .. }) => Opened::AlreadyRunning,
+            _ => Opened::NotStarted,
+        };
+        if opened == Opened::Started {
+            for proof in evidence {
+                proof.watch(cancel.clone(), addon_events.clone()).await;
+            }
+        }
+        // Kept after close, so letting the session go leaves the program running.
+        drop(session);
+        drop(addon_events);
+        let _ = relay.await;
+        opened
     }
 }
 
@@ -741,6 +829,7 @@ mod tests {
                 LaunchPrograms {
                     dalamud: Some(DalamudConfig::default()),
                     programs: vec!["act".to_owned()],
+                    starting: vec!["act".to_owned()],
                     game_version: "2024.01.01.0000.0000".to_owned(),
                 },
                 &mut plan,

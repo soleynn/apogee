@@ -116,6 +116,11 @@ impl StableCode for CoreError {
             Self::Repair { .. } => "err-repair",
             Self::FrontierLink { .. } => "err-frontier-link",
             Self::Unavailable { .. } => "err-unavailable",
+            Self::ProgramOff { .. } => "err-program-off",
+            Self::ProgramNotOpenable { .. } => "err-program-not-openable",
+            Self::ProgramNotOpened { .. } => "err-program-not-opened",
+            Self::GameNotRunning => "err-game-not-running",
+            Self::SessionNotJoinable => "err-session-not-joinable",
         }
     }
 }

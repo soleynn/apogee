@@ -85,6 +85,12 @@ pub enum Command {
         profile: Uuid,
         action: PrefixAction,
     },
+    /// Open an installed program into the profile's game, which is already running, as the
+    /// program's application-menu entry does. Starts no game: with none running it fails.
+    OpenProgram {
+        profile: Uuid,
+        program: crate::ProgramName,
+    },
     FirstRun(FirstRunRequest),
     ImportXivLauncher(ImportXivLauncher),
     /// Fetch pre-login display data (news, gate status, banners).
@@ -188,6 +194,11 @@ impl fmt::Debug for Command {
             Command::Launch { profile } => {
                 f.debug_struct("Launch").field("profile", profile).finish()
             }
+            Command::OpenProgram { profile, program } => f
+                .debug_struct("OpenProgram")
+                .field("profile", profile)
+                .field("program", program)
+                .finish(),
             Command::PatchAndPlay { profile, otp, .. } => f
                 .debug_struct("PatchAndPlay")
                 .field("profile", profile)

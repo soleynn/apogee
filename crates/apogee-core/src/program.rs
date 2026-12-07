@@ -8,7 +8,7 @@
 use apogee_addons::manifest::InjectableKind;
 use apogee_addons::{ComponentManifest, ExternalAddon, SupportTier};
 
-use crate::model::{LaunchSettings, Profile};
+use crate::model::{LaunchSettings, Profile, ProgramStart};
 
 /// One of the programs a profile can switch on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -70,6 +70,35 @@ impl ProgramName {
             Self::Act => launch.act = on,
         }
     }
+
+    /// When `launch` has it start, for a program whose start is the user's choice; `None` for one
+    /// that only works loaded with the game. Dalamud is part of the game's own launch, and
+    /// XivAlexander hooks the game as it starts, so neither can be opened into a running game.
+    #[must_use]
+    pub const fn start(self, launch: &LaunchSettings) -> Option<ProgramStart> {
+        match self {
+            Self::Act => Some(launch.act_start),
+            Self::Dalamud | Self::Xivalexander => None,
+        }
+    }
+
+    /// Set when it starts in `launch`. Returns `false`, changing nothing, for a program whose start
+    /// is not a choice (see [`Self::start`]).
+    pub const fn set_start(self, launch: &mut LaunchSettings, start: ProgramStart) -> bool {
+        match self {
+            Self::Act => {
+                launch.act_start = start;
+                true
+            }
+            Self::Dalamud | Self::Xivalexander => false,
+        }
+    }
+
+    /// Whether a launch of `launch` starts it once the game is up.
+    #[must_use]
+    pub const fn starts_with_game(self, launch: &LaunchSettings) -> bool {
+        self.is_on(launch) && !matches!(self.start(launch), Some(ProgramStart::WhenOpened))
+    }
 }
 
 /// How well the catalog says a program is supported here.
@@ -104,6 +133,8 @@ pub struct ProgramRow {
 pub struct ProgramSetting {
     pub program: ProgramName,
     pub enabled: bool,
+    /// When it starts, for a program whose start is the user's choice (see [`ProgramName::start`]).
+    pub start: Option<ProgramStart>,
     /// `None` when the catalog was unreadable or carries no row for it.
     pub row: Option<ProgramRow>,
 }
@@ -214,6 +245,25 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
+
+    /// Only ACT's start is a choice; it defaults to the game's, and only a program that is on starts.
+    #[test]
+    fn only_act_can_be_left_to_open_later() {
+        let mut launch = LaunchSettings::default();
+        assert_eq!(
+            ProgramName::Act.start(&launch),
+            Some(ProgramStart::WithGame)
+        );
+        assert!(!ProgramName::Act.starts_with_game(&launch));
+        launch.act = true;
+        assert!(ProgramName::Act.starts_with_game(&launch));
+        assert!(ProgramName::Act.set_start(&mut launch, ProgramStart::WhenOpened));
+        assert!(!ProgramName::Act.starts_with_game(&launch));
+        for fixed in [ProgramName::Dalamud, ProgramName::Xivalexander] {
+            assert_eq!(fixed.start(&launch), None);
+            assert!(!fixed.set_start(&mut launch, ProgramStart::WhenOpened));
+        }
+    }
 
     fn profile() -> Profile {
         Profile::new(

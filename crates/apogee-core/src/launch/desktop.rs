@@ -52,27 +52,106 @@ pub(crate) fn ensure(data_home: &Path, game_exe: &Path, class: &str) -> std::io:
     )
 }
 
-/// Install ACT's icon (once, from `act_exe`) and its desktop entry, which the window rule gives ACT's
-/// windows so it has a taskbar entry of its own. The entry names no class: the rule assigns it.
+/// Install ACT's icon (once, from `act_exe`) and its desktop entry.
+///
+/// The window rule gives ACT's windows this entry, so ACT has a taskbar entry of its own; the entry
+/// names no class, since the rule assigns it. With an `open` command line it is also ACT's entry in
+/// the application menu, which runs that command to open ACT into the running game's session.
+/// Without one it stays hidden: ACT cannot be started on its own, outside the game's session.
 ///
 /// # Errors
 /// As [`ensure`].
-pub(crate) fn ensure_act(data_home: &Path, act_exe: &Path) -> std::io::Result<()> {
+pub(crate) fn ensure_act(
+    data_home: &Path,
+    act_exe: &Path,
+    open: Option<&[String]>,
+) -> std::io::Result<()> {
+    let tail = match open.and_then(exec_line) {
+        Some(exec) => format!("Exec={exec}\nCategories=Game;Utility;\n"),
+        None => "Exec=apogee\nNoDisplay=true\n".to_owned(),
+    };
     install(
         data_home,
         act_identity(),
         act_exe,
         &format!(
             "[Desktop Entry]\nType=Application\nName=Advanced Combat Tracker\n\
-             Comment=Started by Apogee beside the game\nIcon={}\nExec=apogee\nNoDisplay=true\n",
+             Comment=Opens ACT beside the running game\nIcon={}\n{tail}",
             act_identity()
         ),
     )
 }
 
+/// Take ACT's desktop entry and icon away again, once a profile no longer installs it. What is not
+/// there is not an error.
+///
+/// # Errors
+/// Whatever removing a file that is there raised.
+pub(crate) fn remove_act(data_home: &Path) -> std::io::Result<()> {
+    let name = act_identity();
+    let icon_dir = data_home.join("icons/hicolor");
+    let mut paths = vec![
+        data_home
+            .join("applications")
+            .join(format!("{name}.desktop")),
+    ];
+    paths.extend(
+        icon_sizes()
+            .iter()
+            .map(|size| icon_path(&icon_dir, size, name)),
+    );
+    for path in paths {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// `command` as a desktop entry's `Exec` value: each argument quoted where it needs to be, with the
+/// characters the specification reserves escaped, and `%` doubled so none reads as a field code.
+/// `None` for an empty command, or one with a control character, which no entry line can hold.
+fn exec_line(command: &[String]) -> Option<String> {
+    if command.is_empty() || command.iter().any(|arg| arg.chars().any(char::is_control)) {
+        return None;
+    }
+    let line = command
+        .iter()
+        .map(|arg| {
+            let arg = arg.replace('%', "%%");
+            let plain = !arg.is_empty()
+                && arg.chars().all(|c| {
+                    c.is_ascii_alphanumeric()
+                        || matches!(c, '/' | '.' | '-' | '_' | '=' | ':' | '+' | ',' | '@')
+                });
+            if plain {
+                return arg;
+            }
+            let mut quoted = String::from("\"");
+            for c in arg.chars() {
+                if matches!(c, '"' | '`' | '$' | '\\') {
+                    quoted.push('\\');
+                }
+                quoted.push(c);
+            }
+            quoted.push('"');
+            // The value is itself an escaped string in the file, which doubles each backslash again.
+            quoted.replace('\\', "\\\\")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some(line)
+}
+
+/// Every edge length an icon may have been installed at.
+fn icon_sizes() -> [&'static str; 5] {
+    ["256x256", "128x128", "64x64", "48x48", "32x32"]
+}
+
 fn install(data_home: &Path, name: &str, exe: &Path, entry: &str) -> std::io::Result<()> {
     let icon_dir = data_home.join("icons/hicolor");
-    let installed = ["256x256", "128x128", "64x64", "48x48", "32x32"]
+    let installed = icon_sizes()
         .iter()
         .any(|size| icon_path(&icon_dir, size, name).is_file());
     if !installed {
@@ -232,6 +311,26 @@ fn rd32(bytes: &[u8], at: usize) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// A plain argument is left alone, one with a space or a reserved character is quoted and
+    /// escaped twice over (once for the command line, once for the file's string), a `%` is doubled
+    /// so it is no field code, and a control character refuses the line.
+    #[test]
+    fn the_open_command_is_quoted_as_the_entry_format_requires() {
+        let line =
+            |args: &[&str]| exec_line(&args.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>());
+        assert_eq!(
+            line(&["/opt/apogee/apogee-cli", "program", "open", "act"]).as_deref(),
+            Some("/opt/apogee/apogee-cli program open act")
+        );
+        assert_eq!(
+            line(&["/home/a b/apogee", "50%"]).as_deref(),
+            Some(r#""/home/a b/apogee" "50%%""#)
+        );
+        assert_eq!(line(&[r#"a"$\b"#]).as_deref(), Some(r#""a\\"\\$\\\\b""#));
+        assert_eq!(line(&["a\nb"]), None);
+        assert_eq!(line(&[]), None);
+    }
+
     fn png(edge: u32) -> Vec<u8> {
         let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
         bytes.extend(edge.to_be_bytes());
@@ -343,7 +442,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let exe = home.path().join("act.exe");
         std::fs::write(&exe, image(&[png(48), png(256)])).unwrap();
-        ensure_act(home.path(), &exe).unwrap();
+        ensure_act(home.path(), &exe, None).unwrap();
         assert_eq!(
             std::fs::read(
                 home.path()
@@ -352,9 +451,30 @@ mod tests {
             .unwrap(),
             png(256)
         );
-        let text =
-            std::fs::read_to_string(home.path().join("applications/apogee-act.desktop")).unwrap();
+        let entry = home.path().join("applications/apogee-act.desktop");
+        let text = std::fs::read_to_string(&entry).unwrap();
         assert!(text.contains("Icon=apogee-act\n") && !text.contains("StartupWMClass"));
+        // Without a way to open it, it stays out of the menu.
+        assert!(text.contains("NoDisplay=true\n"));
+
+        // With one, it is a menu entry that runs it, and it leaves with the icon on removal.
+        let open = ["/opt/apogee", "program", "open", "act"].map(str::to_owned);
+        ensure_act(home.path(), &exe, Some(&open)).unwrap();
+        let text = std::fs::read_to_string(&entry).unwrap();
+        assert!(
+            text.contains("Exec=/opt/apogee program open act\n"),
+            "{text}"
+        );
+        assert!(!text.contains("NoDisplay"));
+        remove_act(home.path()).unwrap();
+        assert!(!entry.exists());
+        assert!(
+            !home
+                .path()
+                .join("icons/hicolor/256x256/apps/apogee-act.png")
+                .exists()
+        );
+        remove_act(home.path()).unwrap();
     }
 
     #[test]

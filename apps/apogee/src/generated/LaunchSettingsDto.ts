@@ -3,7 +3,8 @@ import type { EnvironmentEntryDto } from "./EnvironmentEntryDto";
 import type { GamescopeDto } from "./GamescopeDto";
 import type { GpuSelectDto } from "./GpuSelectDto";
 import type { HudDto } from "./HudDto";
+import type { ProgramStartDto } from "./ProgramStartDto";
 import type { RegionDto } from "./RegionDto";
 import type { SyncChoiceDto } from "./SyncChoiceDto";
 
-export type LaunchSettingsDto = { region: RegionDto, extraArgs: Array<string>, extraEnv: Array<EnvironmentEntryDto>, wrappers: Array<string>, sync: SyncChoiceDto, hud: HudDto, gpu: GpuSelectDto, nvapi: boolean, gamescope: GamescopeDto | null, gamemode: boolean, dalamud: boolean, xivalexander: boolean, act: boolean, };
+export type LaunchSettingsDto = { region: RegionDto, extraArgs: Array<string>, extraEnv: Array<EnvironmentEntryDto>, wrappers: Array<string>, sync: SyncChoiceDto, hud: HudDto, gpu: GpuSelectDto, nvapi: boolean, gamescope: GamescopeDto | null, gamemode: boolean, dalamud: boolean, xivalexander: boolean, act: boolean, actStart: ProgramStartDto, };

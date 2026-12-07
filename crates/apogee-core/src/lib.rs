@@ -83,8 +83,8 @@ pub use first_run::{
 };
 pub use model::{
     Account, AccountKind, LaunchSettings, ListenerSettings, ListenerSources, OtpDelivery,
-    PrefixSelection, Profile, Region, RunnerSelection, STEAM_APP_ID, STEAM_FREE_TRIAL_APP_ID,
-    SecretBackend, Settings,
+    PrefixSelection, Profile, ProgramStart, Region, RunnerSelection, STEAM_APP_ID,
+    STEAM_FREE_TRIAL_APP_ID, SecretBackend, Settings,
 };
 pub use program::{ProgramConsent, ProgramName, ProgramRow, ProgramSetting, ProgramTier};
 pub use setup::{Provenance, ResolvedSetup, SetupValue};

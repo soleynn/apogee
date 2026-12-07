@@ -95,6 +95,22 @@ pub enum CoreError {
     /// typed failure preserves the stream contract instead of panicking or closing without an outcome.
     #[error("{command} is not available in this build")]
     Unavailable { command: &'static str },
+    /// The profile does not install `program`, so there is nothing to open.
+    #[error("profile {profile} does not install {program}")]
+    ProgramOff { profile: Uuid, program: String },
+    /// `program` only works loaded with the game, so it cannot be opened into one already running.
+    #[error("{program} starts only with the game")]
+    ProgramNotOpenable { program: String },
+    /// `program` was not started; why is on the event stream before this.
+    #[error("{program} was not started")]
+    ProgramNotOpened { program: String },
+    /// Opening a program into the game needs the game running.
+    #[error("the game is not running")]
+    GameNotRunning,
+    /// The running game's session cannot take another program in. Restarting the game with a
+    /// program installed to open later makes it joinable.
+    #[error("the running game's session cannot be joined")]
+    SessionNotJoinable,
 }
 
 fn running_game_suffix(process: Option<&apogee_runtime::RunningGame>) -> String {
