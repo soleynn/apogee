@@ -72,6 +72,7 @@ impl StableCode for FlowState {
             Self::NoPrefix => "state-no-prefix",
             Self::FixingPrefix => "state-fixing-prefix",
             Self::RecreatingPrefix => "state-recreating-prefix",
+            Self::WaitingForGame => "state-waiting-for-game",
             Self::Launching => "state-launching",
             Self::Running => "state-running",
             Self::Detached => "state-detached",
@@ -365,6 +366,7 @@ pub const ALL_CODES: &[&str] = &[
     "state-running",
     "state-supervising-addons",
     "state-version-not-serviced",
+    "state-waiting-for-game",
     "state-waiting-for-otp-window",
     "state-waiting-for-pushed-code",
 ];
@@ -442,6 +444,7 @@ mod tests {
             FlowState::NoPrefix,
             FlowState::FixingPrefix,
             FlowState::RecreatingPrefix,
+            FlowState::WaitingForGame,
             FlowState::Launching,
             FlowState::Running,
             FlowState::Detached,
