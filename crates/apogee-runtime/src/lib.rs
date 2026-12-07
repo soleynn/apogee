@@ -93,6 +93,8 @@ mod plan;
 mod progress;
 mod registry;
 #[cfg(target_os = "linux")]
+mod runner_log;
+#[cfg(target_os = "linux")]
 mod session;
 #[cfg(test)]
 #[cfg(target_os = "linux")]
@@ -126,8 +128,8 @@ pub use env::{
     SyncChoice, SyncStatus, compute_environment,
 };
 pub use error::{
-    CatalogError, HealthIssue, HostTool, PrefixHealth, PrefixWants, RuntimeError, SetupStep,
-    StepCancelled,
+    CatalogError, HealthIssue, HostTool, PrefixHealth, PrefixWants, RunnerFailure, RuntimeError,
+    SetupStep, StepCancelled,
 };
 pub use exec::{PrefixRun, ProgramInPrefix};
 #[cfg(target_os = "linux")]
@@ -705,6 +707,7 @@ impl Runtime {
     /// crate will not launch, [`RuntimeError::MissingHostTool`] if the runner or umu cannot be
     /// resolved or if a confined build does not carry the launch's outermost wrapper,
     /// [`RuntimeError::Spawn`] if the process could not be started,
+    /// [`RuntimeError::RunnerExited`] if the runner failed before the game appeared,
     /// [`RuntimeError::GameProcessNotFound`] if the game never appeared inside the time budget,
     /// [`RuntimeError::GameWaitCancelled`] if the wait was stopped, and [`RuntimeError::Io`] if
     /// `/proc` could not be read.
@@ -724,12 +727,19 @@ impl Runtime {
             umu.as_ref().map_err(|tool| *tool),
             &self.inner.confinement,
         )?;
+        // The runner's output goes to a log in the prefix rather than to whatever this process was
+        // started with: it is what explains a launch that failed, and a game that outlives a
+        // launcher that detached cannot be writing into a terminal or pipe that has gone.
+        let log = runner_log::RunnerLog::new(prefix.path(), runner_log::LAUNCH_LOG);
+        let (stdout, stderr) = log.outputs();
+        command.stdout(stdout);
+        command.stderr(stderr);
 
         progress.emit(RuntimeEvent::Spawning {
             runner: runner_name.clone(),
         });
         let mut child = command.spawn().map_err(|source| RuntimeError::Spawn {
-            program: runner_name,
+            program: runner_name.clone(),
             source,
         })?;
 
@@ -747,7 +757,28 @@ impl Runtime {
         // The spawned runner process is the wine loader; it renames itself to the PE basename, so the
         // scanner must prefer the real game process over it.
         let wrapper_pid = child.id().map(|id| id as i32);
-        match supervise::resolve_game(basename, prefix.path(), wrapper_pid, cancel).await {
+        let resolve = || supervise::resolve_game(basename, prefix.path(), wrapper_pid, cancel);
+        let resolved = if plan.supervised().is_some() {
+            // A loader something redirected the launch through exits by design once it has started
+            // the game, and how it exits is reported on its own once the game is found.
+            resolve().await
+        } else {
+            // The runner otherwise stays up for as long as the game does (wine's loader becomes the
+            // game, and umu waits on its container), so one that fails before the game appears has
+            // ended the launch. Its last words are why, and waiting out the scan would only bury
+            // them under a not-found. A clean exit may be a handoff, so the scan carries on.
+            tokio::select! {
+                resolved = resolve() => resolved,
+                exited = child.wait() => match exited {
+                    Ok(status) if !status.success() => Err(RuntimeError::RunnerExited {
+                        program: basename.to_owned(),
+                        failure: log.failure(&runner_name, status),
+                    }),
+                    _ => resolve().await,
+                },
+            }
+        };
+        match resolved {
             Ok(pid) => {
                 progress.emit(RuntimeEvent::GameResolved { pid });
                 // A plan that names another process to supervise is one something redirected, so the

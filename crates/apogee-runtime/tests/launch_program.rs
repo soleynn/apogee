@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use apogee_fetch::Fetcher;
 use apogee_runtime::{
-    LaunchPlan, ProgramStatus, Progress, RunnerKind, Runtime, RuntimeEvent, RuntimePaths,
+    LaunchPlan, ProgramStatus, Progress, RunnerKind, Runtime, RuntimeError, RuntimeEvent,
+    RuntimePaths,
 };
 use serial_test::serial;
 use tokio::sync::mpsc::{self, UnboundedReceiver};
@@ -276,5 +277,57 @@ async fn an_ordinary_launch_reports_no_status_for_the_runner() -> Result<(), Box
         !status_within(&mut events, SILENCE_WINDOW).await,
         "an ordinary launch raises no launch-program status"
     );
+    Ok(())
+}
+
+/// A runner that dies before the game appears ends the launch as soon as it exits, and the error
+/// carries what it said last. This is how umu's container fails on a host without `/usr/bin/true`:
+/// status 1 and one line, which the scan for a game that will never come would otherwise hold for its
+/// whole deadline and then report as nothing found.
+#[tokio::test]
+#[serial]
+async fn a_runner_that_fails_before_the_game_appears_says_why_at_once() -> Result<(), Box<dyn Error>>
+{
+    let root = tempfile::tempdir()?;
+    let runtime = runtime_over(root.path())?;
+    let runner_dir = root.path().join("runner");
+    std::fs::create_dir_all(&runner_dir)?;
+    custom_runner(
+        &runner_dir,
+        "echo 'bwrap: execvp true: No such file or directory' >&2\nexit 1\n",
+    )?;
+
+    let progress = Progress::none();
+    let prefix = runtime
+        .prepare_custom(
+            &runner_dir,
+            RunnerKind::Custom,
+            "stub",
+            &root.path().join("prefix"),
+            &CancellationToken::new(),
+            &progress,
+        )
+        .await?;
+    let plan = LaunchPlan::new("ffxiv_dx11.exe".to_owned(), String::new(), BTreeMap::new())
+        .in_prefix(&prefix);
+
+    let started = std::time::Instant::now();
+    let err = runtime
+        .launch(plan, &CancellationToken::new(), &progress)
+        .await
+        .expect_err("a runner that failed is not a launch");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the launch waited {:?} on a runner that had already exited",
+        started.elapsed()
+    );
+    let RuntimeError::RunnerExited { failure, .. } = &err else {
+        panic!("{err:?}");
+    };
+    assert_eq!(
+        failure.last_lines(),
+        ["bwrap: execvp true: No such file or directory"]
+    );
+    assert!(!failure.status().success());
     Ok(())
 }

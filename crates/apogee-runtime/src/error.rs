@@ -141,6 +141,20 @@ pub enum RuntimeError {
         /// The scan's time budget, which it exhausted.
         waited: Duration,
     },
+    /// The runner exited unsuccessfully before the game appeared, so the launch is over and nothing
+    /// will appear.
+    ///
+    /// Raised as soon as the runner exits rather than when the scan for the game runs out, and
+    /// carrying the runner's last output, since that is the only place the reason is: a container
+    /// that could not start reports nothing else.
+    #[error("the runner exited before {program:?} started")]
+    RunnerExited {
+        /// The executable base name the launch was waiting for.
+        program: String,
+        /// How the runner exited, and what it said last.
+        #[source]
+        failure: RunnerFailure,
+    },
     /// The wait for the game process ended because the run was stopped.
     ///
     /// Its own variant rather than a flag on [`GameProcessNotFound`](Self::GameProcessNotFound):
@@ -190,6 +204,76 @@ pub enum RuntimeError {
 // Named once and read once: the alternative is the same word spelled in two crates, where a typo in
 // either silently stops a stopped run from reading as one.
 pub(crate) const CANCELLED_REASON: &str = "cancelled";
+
+/// A runner that exited unsuccessfully, with the last lines it wrote.
+///
+/// The source of [`RuntimeError::PrefixInit`] when `wineboot` fails, and of
+/// [`RuntimeError::RunnerExited`]. Its message carries those lines, because the exit status alone
+/// names no cause: umu's container dying for want of the host's `/usr/bin/true` is status 1 and one
+/// line on stderr.
+#[derive(Debug)]
+pub struct RunnerFailure {
+    what: String,
+    status: std::process::ExitStatus,
+    last_lines: Vec<String>,
+    log: PathBuf,
+}
+
+impl RunnerFailure {
+    pub(crate) fn new(
+        what: String,
+        status: std::process::ExitStatus,
+        last_lines: Vec<String>,
+        log: PathBuf,
+    ) -> Self {
+        Self {
+            what,
+            status,
+            last_lines,
+            log,
+        }
+    }
+
+    /// What was run: `wineboot`, or the program a launch started.
+    #[must_use]
+    pub fn what(&self) -> &str {
+        &self.what
+    }
+
+    /// How it exited.
+    #[must_use]
+    pub fn status(&self) -> std::process::ExitStatus {
+        self.status
+    }
+
+    /// The last non-blank lines it wrote to standard output and standard error, oldest first. Empty
+    /// when it wrote nothing, or its log could not be made or read.
+    #[must_use]
+    pub fn last_lines(&self) -> &[String] {
+        &self.last_lines
+    }
+
+    /// The log holding everything it wrote.
+    #[must_use]
+    pub fn log(&self) -> &std::path::Path {
+        &self.log
+    }
+}
+
+impl std::fmt::Display for RunnerFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} exited unsuccessfully: {}", self.what, self.status)?;
+        if !self.last_lines.is_empty() {
+            write!(f, "; its last output (all of it is in {:?}):", self.log)?;
+            for line in &self.last_lines {
+                write!(f, "\n    {line}")?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for RunnerFailure {}
 
 /// The source a prefix setup step carries when a cancellation token ended it.
 ///
