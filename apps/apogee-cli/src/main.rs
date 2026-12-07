@@ -418,7 +418,7 @@ enum SecretsCommand {
     Status,
     /// Create the sealed secret file without changing which backend future writes use.
     CreateFile,
-    /// Save a profile's account password, read from the terminal.
+    /// Save a profile's account password, read from the terminal, or from stdin when there is none.
     Save(AccountTargetArgs),
     /// Save the secret a profile's account derives its one-time passwords from, read from stdin, and
     /// stop asking for a code. Takes an `otpauth://` link or the bare base32 secret behind it.
@@ -2831,14 +2831,39 @@ fn parse_local_indexes(specs: &[String]) -> Result<Vec<(Repo, PathBuf)>, CliErro
         .collect()
 }
 
-/// Read the account password from the terminal without echoing it (or a canned value in fixture mode).
+/// Read the account password from the terminal without echoing it, or from stdin when there is no
+/// terminal (or a canned value in fixture mode).
 fn read_password() -> Result<Secret, CliError> {
     #[cfg(feature = "fixtures")]
     if let Some(secret) = fixtures::password() {
         return Ok(secret);
     }
+    // A run with no terminal is a script or a service, which has no one to type at it. Take the
+    // password from stdin there, the way the one-time-password secret is already taken, so an
+    // unattended first run needs no hand on the keyboard. A terminal still gets the silent prompt:
+    // an interactive password that echoed would be the regression this must not introduce.
+    if !std::io::IsTerminal::is_terminal(&io::stdin()) {
+        return read_piped_secret(io::stdin().lock());
+    }
     let password = rpassword::prompt_password("Square Enix password: ")?;
     Ok(Secret::new(password.into_bytes()))
+}
+
+/// Read one piped line into a buffer that is erased when it drops, stripping only its line ending.
+///
+/// Deliberately not [`read_line_erased`], which trims every surrounding space: that is right for an
+/// `otpauth` link and wrong for a password, where a leading or trailing space is a character of the
+/// secret and dropping it would store one that never logs in. Only a trailing `\n` and the `\r`
+/// before it are removed, so what was piped in is what the store receives.
+fn read_piped_secret(mut input: impl io::BufRead) -> Result<Secret, CliError> {
+    let mut line = Zeroizing::new(String::new());
+    if input.read_line(&mut line)? == 0 {
+        return Err("there is no terminal to type a password on, and stdin was empty".into());
+    }
+    let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+    let end = trimmed.strip_suffix('\r').unwrap_or(trimmed).len();
+    line.truncate(end);
+    Ok(into_secret(line))
 }
 
 /// The sealed secret file's passphrase, read from the terminal at the moment the store needs it.
@@ -4420,5 +4445,28 @@ mod tests {
         let inner = Link::new("the disk is full", None);
         let outer = Link::new("the disk is full", Some(inner));
         assert_eq!(describe(&outer), "the disk is full");
+    }
+
+    #[test]
+    fn a_piped_password_keeps_its_spaces_and_loses_only_its_line_ending() {
+        for (piped, stored) in [
+            (&b" pass word \n"[..], &b" pass word "[..]),
+            (b"hunter2 \r\n", b"hunter2 "),
+            (b"no-newline", b"no-newline"),
+            (b"first\nsecond\n", b"first"),
+        ] {
+            let secret = read_piped_secret(piped).expect("one line was piped");
+            assert_eq!(
+                secret.expose(),
+                stored,
+                "piped {:?}",
+                String::from_utf8_lossy(piped)
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_pipe_is_refused_rather_than_saved_as_an_empty_password() {
+        assert!(read_piped_secret(&b""[..]).is_err());
     }
 }
