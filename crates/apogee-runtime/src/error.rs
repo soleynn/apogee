@@ -185,6 +185,18 @@ pub enum RuntimeError {
         /// Why translation failed.
         reason: &'static str,
     },
+    /// A program could not be started inside the container a running game is in, because that
+    /// game process could not be read as a way in.
+    ///
+    /// Its own variant rather than a spawn failure: nothing was started, and starting it through the
+    /// runner instead would put it in a container of its own, out of the game's reach.
+    #[error("the container game process {pid} runs in cannot be entered: {reason}")]
+    ContainerUnreachable {
+        /// The game process whose container was to be entered.
+        pid: i32,
+        /// Why it cannot be.
+        reason: &'static str,
+    },
     /// A tool this crate has to run was not found on the host.
     #[error("missing host tool: {tool:?}")]
     MissingHostTool {
@@ -547,4 +559,6 @@ pub enum HostTool {
     ///
     /// Named under confinement only, as [`Gamescope`](Self::Gamescope).
     Gamemode,
+    /// `nsenter`, which enters the container a running game is in.
+    Nsenter,
 }

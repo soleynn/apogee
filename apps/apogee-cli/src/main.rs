@@ -3629,6 +3629,13 @@ fn render_launch_program_exit(exit: &LaunchProgramExit) -> String {
         .unwrap_or(&exit.program);
     if exit.status.is_success() {
         format!("launch: {name} finished and reported success")
+    } else if exit.game_restarted {
+        // The same event as the restart report, seen from the loader: it gave up on the copy that
+        // went. Said as that, so it does not read as a second failure beside it.
+        format!(
+            "launch: {name} finished reporting failure ({}) because the game restarted itself under              it; this is the restart, not a second problem",
+            exit.status
+        )
     } else {
         format!(
             "launch: {name} finished reporting failure ({}); the game is running, and whatever that \
@@ -3732,6 +3739,25 @@ fn render_addon(event: &AddonEvent) -> String {
             format!("addon: still waiting on {} ({seconds}s)", program.display())
         }
         AddonEvent::Loaded { what, .. } => format!("addon: {what} loaded into the game"),
+        // Said at once and plainly, because the alternative is a minute and a half of silence followed
+        // by "no sign of it": the copy the player is in was started by the game, not by the loader.
+        AddonEvent::GameRestarted {
+            from,
+            to,
+            not_loaded,
+            ..
+        } => {
+            let mut line = format!(
+                "addon: the game restarted itself (pid {from} is now pid {to}); its companions follow the new copy"
+            );
+            if !not_loaded.is_empty() {
+                line.push_str(&format!(
+                    ", and {} was not loaded into it",
+                    not_loaded.join(" and ")
+                ));
+            }
+            line
+        }
         // An absence of proof rather than a verdict, because that is what it is: the game is running,
         // it may still be starting, and the file is named so a reader can settle it themselves.
         AddonEvent::NotConfirmed {
@@ -4468,7 +4494,24 @@ mod tests {
         LaunchProgramExit {
             program: program.to_owned(),
             status,
+            game_restarted: false,
         }
+    }
+
+    /// A loader's failure that belongs to a restart says so, rather than reading as a second
+    /// problem beside the restart report.
+    #[test]
+    fn a_loaders_failure_during_a_restart_is_told_as_the_restart() {
+        let line = render_launch_program_exit(&LaunchProgramExit {
+            game_restarted: true,
+            ..exited(
+                "C:\\dalamud\\Dalamud.Injector.exe",
+                apogee_core::ProgramStatus::Code(-1),
+            )
+        });
+        assert!(line.contains("Dalamud.Injector.exe"), "{line}");
+        assert!(line.contains("restarted itself"), "{line}");
+        assert!(!line.contains("may not be"), "{line}");
     }
 
     /// A loader is named the way the runner that runs it reads a path, which is the Windows form. Split

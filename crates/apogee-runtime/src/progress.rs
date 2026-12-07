@@ -155,6 +155,10 @@ pub enum RuntimeEvent {
         /// launch: this crate does not know what was spawned, and the loaders that redirect a
         /// launch number their own failures.
         status: ProgramStatus,
+        /// Whether the game replaced itself in its first moments. A loader that gives up on the copy
+        /// it started exits with a failure of its own; this says that failure is the restart's, not a
+        /// second thing that went wrong.
+        game_restarted: bool,
     },
 }
 

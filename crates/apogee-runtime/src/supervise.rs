@@ -32,9 +32,6 @@ const POLL_INTERVAL: Duration = Duration::from_millis(150);
 /// runs as one process that loader is the game; for one that starts a separate game process the
 /// real process appears before this grace elapses.
 const LOADER_STABLE_GRACE: Duration = Duration::from_secs(3);
-/// How long to look for a handoff successor before concluding the game is gone. Proton adds loader
-/// layers, so a game can hand off more than once.
-const SUCCESSOR_GRACE: Duration = Duration::from_secs(2);
 /// How long the fallback path waits between liveness checks after `SIGTERM`.
 const KILL_GRACE: Duration = Duration::from_millis(100);
 /// How many liveness checks the fallback path makes before it escalates to `SIGKILL`.
@@ -94,30 +91,6 @@ pub(crate) async fn resolve_game(
                 prefix: expected,
                 waited: RESOLVE_DEADLINE,
             });
-        }
-        tokio::time::sleep(POLL_INTERVAL).await;
-    }
-}
-
-/// The successor a just-exited game process handed off to, if any.
-///
-/// Wine and Proton rename a loader to the PE basename, exec the game, and exit; a still-live match
-/// in the same prefix that is not `prev` is that handoff. Polls for [`SUCCESSOR_GRACE`], then
-/// reports `None`, which means the game is really gone.
-pub(crate) async fn successor(basename: &str, prefix_path: &Path, prev: i32) -> Option<i32> {
-    let target = comm_target(basename);
-    let expected = prefix_path
-        .canonicalize()
-        .unwrap_or_else(|_| prefix_path.to_path_buf());
-    let start = Instant::now();
-    loop {
-        if let Ok(pids) = scan_matches(&target, &expected)
-            && let Some(&pid) = pids.iter().find(|&&p| p != prev)
-        {
-            return Some(pid);
-        }
-        if start.elapsed() >= SUCCESSOR_GRACE {
-            return None;
         }
         tokio::time::sleep(POLL_INTERVAL).await;
     }
@@ -277,7 +250,7 @@ pub(crate) fn comm_target(basename: &str) -> String {
 }
 
 /// The value of `KEY=` in a NUL-separated `environ` blob.
-fn find_env(environ: &[u8], key: &[u8]) -> Option<PathBuf> {
+pub(crate) fn find_env(environ: &[u8], key: &[u8]) -> Option<PathBuf> {
     let mut needle = Vec::with_capacity(key.len() + 1);
     needle.extend_from_slice(key);
     needle.push(b'=');
@@ -292,7 +265,7 @@ fn find_env(environ: &[u8], key: &[u8]) -> Option<PathBuf> {
 /// Matches the raw path, which is what plain wine sets, or the `pfx`-stripped parent, which is
 /// where Proton relocates the live prefix to. Raw first, so a plain-wine prefix whose own directory
 /// is named `pfx` still matches.
-fn wineprefix_matches(found: &Path, expected: &Path) -> bool {
+pub(crate) fn wineprefix_matches(found: &Path, expected: &Path) -> bool {
     if canonical_eq(found, expected) {
         return true;
     }

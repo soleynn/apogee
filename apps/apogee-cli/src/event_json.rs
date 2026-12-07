@@ -84,6 +84,7 @@ fn event_value(event: &Event) -> Value {
             "code": code,
             "program": exit.program,
             "status": program_status_value(exit.status),
+            "gameRestarted": exit.game_restarted,
         }),
         // Error Display text can carry paths and protocol excerpts. Only explicitly selected fields
         // cross this boundary; diagnostics belong on stderr when explicitly enabled.
@@ -280,6 +281,17 @@ fn addon_value(event: &AddonEvent) -> Value {
         AddonEvent::Loaded { what, .. } => json!({
             "kind": "loaded",
             "what": what,
+        }),
+        AddonEvent::GameRestarted {
+            from,
+            to,
+            not_loaded,
+            ..
+        } => json!({
+            "kind": "gameRestarted",
+            "from": from,
+            "to": to,
+            "notLoaded": not_loaded,
         }),
         AddonEvent::NotConfirmed {
             what,

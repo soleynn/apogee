@@ -256,6 +256,19 @@ impl GameSession {
         self.pid
     }
 
+    /// Watch the game through its first moments. The game is this launch's own child here, with no
+    /// process table between it and the launcher, so there is nothing to follow and it is always
+    /// [`GameStart::Steady`](crate::GameStart::Steady).
+    ///
+    /// # Errors
+    /// None on this target.
+    pub async fn settle(
+        &self,
+        _cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<crate::GameStart, RuntimeError> {
+        Ok(crate::GameStart::Steady)
+    }
+
     /// Resolve when the game process exits.
     ///
     /// # Errors

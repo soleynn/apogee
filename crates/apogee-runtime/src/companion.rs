@@ -21,8 +21,8 @@ use std::time::Duration;
 use rustix::process::{Pid, Signal, kill_process_group, test_kill_process_group};
 use tokio::process::{Child, Command};
 
-use crate::error::RuntimeError;
-use crate::flatpak::{Confinement, Invocation, host_arguments};
+use crate::error::{HostTool, RuntimeError};
+use crate::flatpak::{Confinement, Invocation, host_arguments, on_path};
 use crate::plan::Prefix;
 use crate::spawn::{prefix_env, prefix_launcher, resolve_umu};
 use crate::supervise::{ExitWatch, wait_exit, watch_exit};
@@ -54,6 +54,9 @@ pub struct CompanionSpec {
     prefix: Option<Prefix>,
     env: BTreeMap<String, String>,
     working_dir: Option<PathBuf>,
+    /// The game process whose container a prefix companion enters, rather than reaching the prefix
+    /// through the runner's own launcher.
+    join: Option<Join>,
 }
 
 impl CompanionSpec {
@@ -69,6 +72,7 @@ impl CompanionSpec {
             prefix: None,
             env: BTreeMap::new(),
             working_dir: None,
+            join: None,
         }
     }
 
@@ -108,6 +112,40 @@ impl CompanionSpec {
     #[must_use]
     pub fn working_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.working_dir = Some(dir.into());
+        self
+    }
+
+    /// Start a prefix companion inside the container `game_pid` runs in, as a client of that game's
+    /// wine server, instead of through the runner's launcher.
+    ///
+    /// For a game whose container no longer takes programs in through its runner: umu's join goes
+    /// through a service the container's first program hosts, and when that program is a loader that
+    /// started the game and left, or a game copy that replaced itself, the service has gone with it
+    /// and umu would quietly start a second container instead. Entering the namespaces of the game
+    /// process itself reaches the container for as long as the game is in it.
+    ///
+    /// The companion runs under the wine the game runs under, with what of the game's environment a
+    /// program in that container needs to be one (wine's, the container's and the desktop session's,
+    /// never the game's own graphics, overlay or loader settings) and then this spec's. `started` is
+    /// the game process's start time in clock ticks since boot, when it is known: the container is
+    /// entered only while that pid is still that process. Its exit status is the program's own, as on
+    /// a plain wine runner. A host companion ignores this.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// # use apogee_runtime::{CompanionSpec, Prefix};
+    /// # fn demo(prefix: &Prefix, game_pid: i32) -> CompanionSpec {
+    /// CompanionSpec::in_prefix("/prefix/drive_c/Tools/overlay.exe", Vec::new(), prefix)
+    ///     .joining(game_pid, None)
+    /// # }
+    /// ```
+    #[must_use]
+    pub fn joining(mut self, game_pid: i32, started: Option<u64>) -> Self {
+        self.join = Some(Join {
+            pid: game_pid,
+            started,
+        });
         self
     }
 
@@ -313,6 +351,14 @@ fn compose(
     tools_dir: &Path,
     confinement: &Confinement,
 ) -> Result<Command, RuntimeError> {
+    if let (Some(_), Some(join)) = (spec.prefix.as_ref(), spec.join) {
+        let nsenter = on_path("nsenter").ok_or(RuntimeError::MissingHostTool {
+            tool: HostTool::Nsenter,
+        })?;
+        let container = Container::read(join)?;
+        check_entry(&nsenter, &container, spec)?;
+        return Ok(joined_command(&nsenter, &container, spec));
+    }
     if let Some(prefix) = spec.prefix.as_ref() {
         let umu = resolve_umu(tools_dir);
         let mut command = prefix_launcher(prefix, umu.as_ref().map_err(|tool| *tool))?.command();
@@ -336,6 +382,296 @@ fn compose(
         spec.working_dir.as_deref(),
     ));
     Ok(command)
+}
+
+/// The game process a joining companion enters through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Join {
+    pid: i32,
+    /// Its start time, to tell it from a later process that reused the pid.
+    started: Option<u64>,
+}
+
+/// The variables of a game's environment a program entering its container takes, by exact name.
+///
+/// An allowlist rather than a denylist, because the game's environment is mostly the game's: its
+/// graphics and overlay settings (`MANGOHUD`, `DXVK_HUD`, a PRIME offload), the loader's own runtime,
+/// the user's custom variables for the game, and the request to join umu's container that this way
+/// in replaces. What is kept makes the program a wine client in that container on that desktop: the
+/// prefix and wine's own settings (synchronization has to match the server's), the container's
+/// library and driver locations, and the session's display, audio and bus.
+const INHERITED: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "LANG",
+    "LANGUAGE",
+    "TZ",
+    "TERM",
+    "DISPLAY",
+    "WAYLAND_DISPLAY",
+    "XAUTHORITY",
+    "XDG_RUNTIME_DIR",
+    "XDG_DATA_DIRS",
+    "XDG_CONFIG_DIRS",
+    "XDG_SESSION_TYPE",
+    "XDG_CURRENT_DESKTOP",
+    "DBUS_SESSION_BUS_ADDRESS",
+    "PULSE_SERVER",
+    "PULSE_COOKIE",
+    "PIPEWIRE_REMOTE",
+    "LD_LIBRARY_PATH",
+    "FONTCONFIG_FILE",
+    "FONTCONFIG_PATH",
+    "LIBGL_DRIVERS_PATH",
+    "LIBVA_DRIVERS_PATH",
+    "__EGL_VENDOR_LIBRARY_DIRS",
+    "__EGL_VENDOR_LIBRARY_FILENAMES",
+    "VK_ICD_FILENAMES",
+    "VK_DRIVER_FILES",
+    "WINEPREFIX",
+    "WINEARCH",
+    "WINEDLLPATH",
+    "WINELOADER",
+    "WINESERVER",
+    "WINEDEBUG",
+    "WINEDLLOVERRIDES",
+    "WINEFSYNC",
+    "WINEESYNC",
+    "WINENTSYNC",
+];
+
+/// The same, by prefix: locale categories, and the container's and the compatibility layer's own
+/// plumbing, which name where things are rather than how the game should behave.
+const INHERITED_PREFIXES: &[&str] = &["LC_", "STEAM_COMPAT_", "PRESSURE_VESSEL_"];
+
+/// Whether a program entering the game's container takes `key` from the game's environment.
+fn inherited(key: &str) -> bool {
+    INHERITED.contains(&key)
+        || INHERITED_PREFIXES
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+}
+
+/// What entering a running game's container takes, read from the game process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Container {
+    /// The game process whose namespaces are entered.
+    pid: i32,
+    /// What of its environment is [`inherited`].
+    env: Vec<(String, String)>,
+    /// The `wine` it runs under, as a path inside the container.
+    wine: PathBuf,
+}
+
+impl Container {
+    /// Read the joined process's environment and the wine it runs under.
+    ///
+    /// # Errors
+    /// [`RuntimeError::ContainerUnreachable`] when the process is gone, is no longer the process that
+    /// was meant (its pid now belongs to something started later), is not this user's, or runs under
+    /// no wine that can be found.
+    fn read(join: Join) -> Result<Self, RuntimeError> {
+        let pid = join.pid;
+        let unreachable = |reason| RuntimeError::ContainerUnreachable { pid, reason };
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map_err(|_| unreachable("it is no longer running"))?;
+        if let Some(expected) = join.started
+            && crate::follow::parse_stat(&stat).map(|(_, started)| started) != Some(expected)
+        {
+            return Err(unreachable("its pid now belongs to another process"));
+        }
+        let environ = std::fs::read(format!("/proc/{pid}/environ"))
+            .map_err(|_| unreachable("its environment cannot be read"))?;
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map_err(|_| unreachable("its executable cannot be read"))?;
+        // Its own root, which is how a path inside its mount namespace is reached from outside it.
+        let root = PathBuf::from(format!("/proc/{pid}/root"));
+        let wine = wine_beside(&exe, |inside| is_file_in_root(&root, inside))
+            .ok_or_else(|| unreachable("no wine was found beside the executable it runs"))?;
+        Ok(Self {
+            pid,
+            env: inherited_env(&environ),
+            wine,
+        })
+    }
+}
+
+/// The `bin/wine` nearest above `exe`, the binary a wine process runs (a preloader or the unix-side
+/// loader, which sit a few directories under the build's root), checked with `exists`.
+fn wine_beside(exe: &Path, exists: impl Fn(&Path) -> bool) -> Option<PathBuf> {
+    exe.ancestors()
+        .skip(1)
+        .map(|dir| dir.join("bin/wine"))
+        .find(|wine| exists(wine))
+}
+
+/// How many links a path is followed through inside a root before it is given up on, as the kernel
+/// does.
+const MAX_LINKS: usize = 40;
+
+/// Whether `inside`, an absolute path as a process under `root` sees it, is a regular file there.
+///
+/// Followed one component at a time, with every link resolved against `root` rather than against
+/// this process's own: a container's `bin/wine` that is an absolute link names a file in the
+/// container, and following it from here would answer for whatever the host has at that path.
+fn is_file_in_root(root: &Path, inside: &Path) -> bool {
+    resolve_in_root(root, inside).is_some_and(|resolved| {
+        std::fs::symlink_metadata(root.join(resolved.strip_prefix("/").unwrap_or(&resolved)))
+            .is_ok_and(|meta| meta.is_file())
+    })
+}
+
+/// `inside` with every link resolved against `root`, as an absolute path under it, or `None` when
+/// it leads nowhere or loops.
+fn resolve_in_root(root: &Path, inside: &Path) -> Option<PathBuf> {
+    use std::path::Component;
+    let mut pending: Vec<std::ffi::OsString> = inside
+        .components()
+        .rev()
+        .filter_map(|component| match component {
+            Component::Normal(name) => Some(name.to_owned()),
+            Component::ParentDir => Some("..".into()),
+            _ => None,
+        })
+        .collect();
+    let mut resolved = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = pending.pop() {
+        if name == ".." {
+            resolved.pop();
+            continue;
+        }
+        let candidate = resolved.join(&name);
+        let on_disk = root.join(candidate.strip_prefix("/").ok()?);
+        match std::fs::read_link(&on_disk) {
+            Ok(target) => {
+                links += 1;
+                if links > MAX_LINKS {
+                    return None;
+                }
+                if target.is_absolute() {
+                    resolved = PathBuf::from("/");
+                }
+                pending.extend(
+                    target
+                        .components()
+                        .rev()
+                        .filter_map(|component| match component {
+                            Component::Normal(name) => Some(name.to_owned()),
+                            Component::ParentDir => Some("..".into()),
+                            _ => None,
+                        }),
+                );
+            }
+            Err(_) => resolved = candidate,
+        }
+    }
+    Some(resolved)
+}
+
+/// The `KEY=value` records of a NUL-separated `environ` that a program entering the container takes
+/// ([`inherited`]).
+fn inherited_env(environ: &[u8]) -> Vec<(String, String)> {
+    environ
+        .split(|&byte| byte == 0)
+        .filter_map(|record| std::str::from_utf8(record).ok())
+        .filter_map(|record| record.split_once('='))
+        .filter(|(key, _)| inherited(key))
+        .map(|(key, value)| (key.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// The environment a joining companion runs with: what it inherits from the game, then the spec's
+/// variables over it. A DLL override list the spec sets is appended to the inherited one rather than
+/// replacing it, the way a companion's list is merged with the game's everywhere else, since the
+/// inherited list is what keeps the runner's own libraries working in that prefix.
+fn joined_env(container: &Container, spec: &CompanionSpec) -> BTreeMap<String, String> {
+    let mut env: BTreeMap<String, String> = container.env.iter().cloned().collect();
+    for (key, value) in &spec.env {
+        let value = match (key.as_str(), env.get(key)) {
+            ("WINEDLLOVERRIDES", Some(base)) if !base.is_empty() && !value.is_empty() => {
+                format!("{base};{value}")
+            }
+            _ => value.clone(),
+        };
+        env.insert(key.clone(), value);
+    }
+    env
+}
+
+/// The `nsenter` arguments that enter `container`'s user and mount namespaces, working in `dir`.
+fn entry_args(container: &Container, dir: &Path) -> Vec<std::ffi::OsString> {
+    vec![
+        format!("--target={}", container.pid).into(),
+        "--user".into(),
+        "--mount".into(),
+        "--preserve-credentials".into(),
+        format!("--wd={}", dir.display()).into(),
+        "--".into(),
+    ]
+}
+
+fn working_dir(spec: &CompanionSpec) -> &Path {
+    spec.working_dir
+        .as_deref()
+        .unwrap_or_else(|| Path::new("/"))
+}
+
+/// Enter `container` the way the companion will and check its wine is there, before the companion
+/// is started.
+///
+/// `nsenter` that cannot enter a namespace exits 1, which is a status the program could equally
+/// return as its own answer (a game-access helper refusing, say), so a refused entry would read as
+/// the program failing. Asking first, with a probe whose only failure is the entry or the wine
+/// path, says which. What it cannot cover is the moment between the probe and the start: a game that
+/// exits in it leaves the start's own exit 1 to be read as the program's.
+///
+/// # Errors
+/// [`RuntimeError::ContainerUnreachable`] when the probe fails or cannot be run.
+fn check_entry(
+    nsenter: &Path,
+    container: &Container,
+    spec: &CompanionSpec,
+) -> Result<(), RuntimeError> {
+    let status = std::process::Command::new(nsenter)
+        .args(entry_args(container, working_dir(spec)))
+        .arg("test")
+        .arg("-x")
+        .arg(&container.wine)
+        .env_clear()
+        .envs(&container.env.iter().cloned().collect::<BTreeMap<_, _>>())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        _ => Err(RuntimeError::ContainerUnreachable {
+            pid: container.pid,
+            reason: "its namespaces could not be entered, or its wine is not there from inside",
+        }),
+    }
+}
+
+/// The command that starts `spec` inside `container`: `nsenter` into the game's user and mount
+/// namespaces, then the container's own wine running the program.
+///
+/// The environment is replaced rather than extended, because this launcher's own is the host's and
+/// the program runs in the container ([`joined_env`]). The working directory is set by `nsenter`
+/// once inside, since a host directory may not exist there.
+fn joined_command(nsenter: &Path, container: &Container, spec: &CompanionSpec) -> Command {
+    let mut command = Command::new(nsenter);
+    command
+        .args(entry_args(container, working_dir(spec)))
+        .arg(&container.wine)
+        .arg(&spec.program)
+        .args(&spec.args);
+    command.env_clear();
+    command.envs(joined_env(container, spec));
+    command
 }
 
 /// The part of a command that is the same wherever it runs: its arguments, the caller's environment
@@ -604,5 +940,205 @@ mod tests {
             std::fs::read_to_string(&out).expect("argv"),
             "one two \"three\"\n"
         );
+    }
+
+    /// A companion joining the game's container enters the game's namespaces and runs under the
+    /// game's own wine, never the runner's launcher: under umu that launcher is what would start a
+    /// second container. What it carries of the game's environment is what makes it a wine client
+    /// there, never the game's overlay, graphics, offload, loader or custom settings nor the request
+    /// to join through umu, then the caller's variables on top, with a DLL override list merged into
+    /// the inherited one rather than replacing it.
+    #[test]
+    fn a_joining_companion_enters_the_game_container_with_the_game_environment() {
+        let prefix = Prefix::new(
+            PathBuf::from("/prefixes/play"),
+            crate::plan::RunnerHandle::for_test(
+                PathBuf::from("/runners/proton"),
+                crate::catalog::RunnerKind::ProtonUmu,
+                "GE-Proton",
+                "11-12",
+            ),
+        );
+        let container = Container {
+            pid: 4242,
+            env: inherited_env(
+                b"WINEPREFIX=/prefixes/play/pfx\0WINESERVERSOCKET=7\0WINEFSYNC=1\0\
+                  LD_PRELOAD=/overlay.so\0APOGEE_GAME_PID=1\0MANGOHUD=1\0DXVK_HUD=fps\0\
+                  DRI_PRIME=1\0__NV_PRIME_RENDER_OFFLOAD=1\0UMU_CONTAINER_NSENTER=1\0\
+                  DALAMUD_RUNTIME=Z:\\dalamud\0DOTNET_ROOT=Z:\\dalamud\0MY_GAME_TWEAK=on\0\
+                  WINEDLLOVERRIDES=d3d11=n\0STEAM_COMPAT_DATA_PATH=/prefixes/play\0LC_ALL=C\0",
+            ),
+            wine: PathBuf::from("/runners/proton/files/bin/wine"),
+        };
+        let mut caller = BTreeMap::new();
+        caller.insert("APOGEE_GAME_PID".to_owned(), "4242".to_owned());
+        caller.insert("WINEDLLOVERRIDES".to_owned(), "mscoree=b".to_owned());
+        let spec = CompanionSpec::in_prefix(
+            "/prefixes/play/pfx/drive_c/Apogee/ACT/act.exe",
+            vec!["-portable".to_owned()],
+            &prefix,
+        )
+        .env(caller)
+        .working_dir("/prefixes/play/pfx/drive_c/Apogee/ACT")
+        .joining(4242, None);
+
+        let command = joined_command(Path::new("/usr/bin/nsenter"), &container, &spec);
+        let std = command.as_std();
+
+        assert_eq!(std.get_program(), "/usr/bin/nsenter");
+        let args: Vec<_> = std.get_args().map(|a| a.to_string_lossy()).collect();
+        assert_eq!(
+            args,
+            [
+                "--target=4242",
+                "--user",
+                "--mount",
+                "--preserve-credentials",
+                "--wd=/prefixes/play/pfx/drive_c/Apogee/ACT",
+                "--",
+                "/runners/proton/files/bin/wine",
+                "/prefixes/play/pfx/drive_c/Apogee/ACT/act.exe",
+                "-portable",
+            ]
+        );
+        let env: BTreeMap<String, Option<String>> = std
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned()),
+                )
+            })
+            .collect();
+        let set = |key: &str| env.get(key).cloned().flatten();
+        assert_eq!(set("WINEPREFIX").as_deref(), Some("/prefixes/play/pfx"));
+        assert_eq!(set("WINEFSYNC").as_deref(), Some("1"));
+        assert_eq!(set("APOGEE_GAME_PID").as_deref(), Some("4242"));
+        assert_eq!(
+            set("STEAM_COMPAT_DATA_PATH").as_deref(),
+            Some("/prefixes/play")
+        );
+        assert_eq!(set("LC_ALL").as_deref(), Some("C"));
+        assert_eq!(
+            set("WINEDLLOVERRIDES").as_deref(),
+            Some("d3d11=n;mscoree=b")
+        );
+        for dropped in [
+            "WINESERVERSOCKET",
+            "LD_PRELOAD",
+            "MANGOHUD",
+            "DXVK_HUD",
+            "DRI_PRIME",
+            "__NV_PRIME_RENDER_OFFLOAD",
+            "UMU_CONTAINER_NSENTER",
+            "DALAMUD_RUNTIME",
+            "DOTNET_ROOT",
+            "MY_GAME_TWEAK",
+        ] {
+            assert_eq!(set(dropped), None, "{dropped} reached the companion");
+        }
+        // Not the runner's launcher variables either: nothing here goes through umu.
+        assert_eq!(set("PROTONPATH"), None);
+        assert_eq!(set("GAMEID"), None);
+    }
+
+    /// A container's wine that is an absolute link is followed inside the container's root: what the
+    /// link names on the host is not what the container has there.
+    #[test]
+    fn a_link_inside_a_container_is_followed_against_its_root() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("files/bin")).expect("bin");
+        std::fs::create_dir_all(root.join("real")).expect("real");
+        std::fs::write(root.join("real/wine"), b"").expect("wine");
+        std::os::unix::fs::symlink("/real/wine", root.join("files/bin/wine")).expect("link");
+        // A link to something only the host has: a file that exists here and not under the root.
+        let host_only = dir.path().join("host-only");
+        std::fs::write(&host_only, b"").expect("host file");
+        std::fs::create_dir_all(root.join("other/bin")).expect("other");
+        std::os::unix::fs::symlink(&host_only, root.join("other/bin/wine")).expect("link");
+        std::os::unix::fs::symlink("loop", root.join("loop")).expect("loop");
+
+        assert!(is_file_in_root(root, Path::new("/files/bin/wine")));
+        assert!(is_file_in_root(
+            root,
+            Path::new("/files/bin/../../real/wine")
+        ));
+        assert!(!is_file_in_root(root, Path::new("/other/bin/wine")));
+        assert!(!is_file_in_root(root, Path::new("/loop")));
+        assert!(!is_file_in_root(root, Path::new("/files/bin")));
+    }
+
+    /// An entry refused by the kernel is said as the container being unreachable, not left for the
+    /// program's start to fail with the same exit status the program could give as its own answer.
+    #[test]
+    fn a_refused_entry_is_the_container_unreachable() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let fake = |name: &str, code: i32| {
+            let path = dir.path().join(name);
+            std::fs::write(
+                &path,
+                format!("#!/bin/sh\n[ \"$1\" = {PROBE} ] && exit 0\nexit {code}\n"),
+            )
+            .expect("write");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+            wait_until_runnable(&path);
+            path
+        };
+        let container = Container {
+            pid: 4242,
+            env: Vec::new(),
+            wine: PathBuf::from("/runners/proton/files/bin/wine"),
+        };
+        let spec = CompanionSpec::host("/prefix/drive_c/act.exe", Vec::new());
+
+        assert!(check_entry(&fake("entered", 0), &container, &spec).is_ok());
+        assert!(matches!(
+            check_entry(&fake("refused", 1), &container, &spec),
+            Err(RuntimeError::ContainerUnreachable { pid: 4242, .. })
+        ));
+        assert!(matches!(
+            check_entry(&dir.path().join("absent"), &container, &spec),
+            Err(RuntimeError::ContainerUnreachable { .. })
+        ));
+    }
+
+    /// A pid that now belongs to a process started after the one meant is not entered.
+    #[test]
+    fn a_reused_pid_is_not_entered() {
+        let me = std::process::id().cast_signed();
+        let err = Container::read(Join {
+            pid: me,
+            started: Some(1),
+        });
+        assert!(
+            matches!(
+                err,
+                Err(RuntimeError::ContainerUnreachable {
+                    reason: "its pid now belongs to another process",
+                    ..
+                })
+            ),
+            "{err:?}"
+        );
+    }
+
+    /// The wine a game runs under is found from the binary its process runs, a few directories
+    /// under the build's root in either layout a wine build ships.
+    #[test]
+    fn the_wine_beside_a_game_process_is_found_from_its_executable() {
+        let root = "/runners/proton/files";
+        let present = |path: &Path| path == Path::new("/runners/proton/files/bin/wine");
+        for exe in [
+            "/runners/proton/files/bin/wine64-preloader",
+            "/runners/proton/files/lib/wine/x86_64-unix/wine",
+        ] {
+            assert_eq!(
+                wine_beside(Path::new(exe), present),
+                Some(PathBuf::from(format!("{root}/bin/wine"))),
+                "{exe}"
+            );
+        }
+        assert_eq!(wine_beside(Path::new("/usr/bin/sleep"), present), None);
     }
 }

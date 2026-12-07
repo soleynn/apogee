@@ -148,6 +148,21 @@ impl GatedPrograms {
     }
 }
 
+/// The game companions are started against, as its first moments left it.
+#[derive(Debug, Clone)]
+pub(crate) struct StartedGame {
+    /// The host pid of the game now.
+    pub(crate) pid: i32,
+    /// Whether companions inside the prefix enter the game's container through its process, because
+    /// the container no longer takes programs in through the runner.
+    pub(crate) join_container: bool,
+    /// What the game's first moments came to: a restart names the pid the launch resolved, which
+    /// [`Self::pid`] has replaced.
+    pub(crate) settled: apogee_runtime::GameStart,
+    /// Where the game is now, asked again each time a companion enters its container.
+    pub(crate) tracker: Option<apogee_runtime::GameTracker>,
+}
+
 /// What a launch's addon pass decided before the spawn.
 #[derive(Debug, Default)]
 pub(crate) struct PreparedAddons {
@@ -238,16 +253,17 @@ pub(crate) trait AddonBackend: Send + Sync {
     /// Infallible by design: a helper tool that cannot start is reported on `events` and in the
     /// returned lifecycle's failures, never as an error that would fail a launch already in progress.
     ///
-    /// `shared_env` is what a companion inside the prefix must share with the game to join its wine
-    /// session rather than start a second one. `confirming` is what [`Self::prepare_launch`] came back
-    /// with: the proof to watch for, from whatever took the launch over. Watching is the only such
-    /// report every runner can produce, since a loader's own exit status is unreachable behind a
-    /// container-style runner. `None` is an ordinary launch, or one whose companion leaves nothing to
-    /// confirm.
+    /// `game` is the process to aim at and how to reach its session. `shared_env` is what a companion
+    /// inside the prefix must share with the game to join its wine session rather than start a second
+    /// one. `confirming` is what [`Self::prepare_launch`] came back with: the proof to watch for, from
+    /// whatever took the launch over. Watching is the only such report every runner can produce, since
+    /// a loader's own exit status is unreachable behind a container-style runner. `None` is an ordinary
+    /// launch, or one whose companion leaves nothing to confirm. When the game replaced itself, what
+    /// was loaded into the first copy is not in this one: that is said at once and not watched for.
     #[allow(clippy::too_many_arguments)]
     async fn start(
         &self,
-        game_pid: i32,
+        game: StartedGame,
         prefix: Option<Prefix>,
         shared_env: BTreeMap<String, String>,
         programs: GatedPrograms,

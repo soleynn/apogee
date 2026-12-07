@@ -552,6 +552,24 @@ impl GameHandle for RuntimeGameHandle {
         self.session.game_pid()
     }
 
+    #[cfg(target_os = "linux")]
+    fn tracker(&self) -> Option<apogee_runtime::GameTracker> {
+        Some(self.session.tracker())
+    }
+
+    /// No target but Linux follows the game.
+    #[cfg(not(target_os = "linux"))]
+    fn tracker(&self) -> Option<apogee_runtime::GameTracker> {
+        None
+    }
+
+    async fn settle(
+        &self,
+        cancel: &CancellationToken,
+    ) -> Result<apogee_runtime::GameStart, CoreError> {
+        Ok(self.session.settle(cancel).await?)
+    }
+
     async fn wait(&self) -> Result<(), CoreError> {
         self.session.wait().await?;
         Ok(())
@@ -605,12 +623,15 @@ fn to_core_event(event: RuntimeEvent) -> Option<Event> {
         })),
         // Passed through with the status untouched. This layer knows a program was redirected and not
         // which companion did it, so it adds nothing and hides nothing.
-        RuntimeEvent::LaunchProgramExited { program, status } => {
-            Some(Event::LaunchProgramExited(LaunchProgramExit {
-                program,
-                status,
-            }))
-        }
+        RuntimeEvent::LaunchProgramExited {
+            program,
+            status,
+            game_restarted,
+        } => Some(Event::LaunchProgramExited(LaunchProgramExit {
+            game_restarted,
+            program,
+            status,
+        })),
         _ => None,
     }
 }
@@ -824,6 +845,7 @@ mod tests {
         let event = to_core_event(RuntimeEvent::LaunchProgramExited {
             program: "/loader/Loader.exe".to_owned(),
             status: apogee_runtime::ProgramStatus::Code(3),
+            game_restarted: true,
         });
 
         let Some(Event::LaunchProgramExited(exit)) = event else {
@@ -831,6 +853,9 @@ mod tests {
         };
         assert_eq!(exit.program, "/loader/Loader.exe");
         assert_eq!(exit.status, apogee_runtime::ProgramStatus::Code(3));
+        // Said alongside the status, so the loader giving up on a copy of the game that replaced
+        // itself does not read as a second failure.
+        assert!(exit.game_restarted);
     }
 
     /// The rest of the runtime's stream is it narrating its own steps. Forwarding those would put a line

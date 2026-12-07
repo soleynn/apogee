@@ -46,6 +46,12 @@ pub(crate) enum AddonCall {
     },
     Started {
         game_pid: i32,
+        /// The pid the launch resolved, when the game replaced itself before the companions started.
+        replaced: Option<i32>,
+        /// Whether companions inside the prefix were to enter the game's container directly.
+        join_container: bool,
+        /// What the game's first moments came to, as the flow handed it over.
+        settled: apogee_runtime::GameStart,
         /// Whether the launch asked for proof that what redirected it came up.
         confirming: bool,
         count: usize,
@@ -194,6 +200,8 @@ impl AddonBackend for FakeAddons {
             };
         }
         plan.set_inserted_args(self.inserted_args.clone());
+        // As a loader's redirect does: the program spawned is not the game, so the game is waited on.
+        plan.set_supervised("ffxiv_dx11.exe");
         // A companion that composed itself into the launch is one there is something to confirm about.
         // The path is never read: what a flow test asks is whether the proof reached the start.
         PreparedAddons {
@@ -265,7 +273,7 @@ impl AddonBackend for FakeAddons {
 
     async fn start(
         &self,
-        game_pid: i32,
+        game: super::StartedGame,
         _prefix: Option<Prefix>,
         shared_env: std::collections::BTreeMap<String, String>,
         programs: GatedPrograms,
@@ -293,7 +301,13 @@ impl AddonBackend for FakeAddons {
             .collect();
         list.extend(addons);
         self.record(AddonCall::Started {
-            game_pid,
+            game_pid: game.pid,
+            replaced: match game.settled {
+                apogee_runtime::GameStart::Restarted { from, .. } => Some(from),
+                _ => None,
+            },
+            join_container: game.join_container,
+            settled: game.settled,
             confirming: confirming.is_some(),
             count: list.len(),
         });

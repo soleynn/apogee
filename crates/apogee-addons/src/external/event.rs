@@ -89,6 +89,21 @@ pub enum AddonEvent {
         /// What came up inside the game.
         what: String,
     },
+    /// The game exited straight after starting and a fresh copy came up in its session on its own,
+    /// and the companions are started against that copy.
+    ///
+    /// `not_loaded` names what was loaded into the copy the launch started and is therefore not in
+    /// this one: a loader puts its payload into the process it starts, and this one was started by
+    /// the game. Said here, at once, rather than left to a watch for proof that cannot arrive.
+    #[non_exhaustive]
+    GameRestarted {
+        /// The process the launch started.
+        from: i32,
+        /// The copy that replaced it, which is the game from here on.
+        to: i32,
+        /// What is not inside the game as a result, by name.
+        not_loaded: Vec<String>,
+    },
     /// No such proof yet, after waiting.
     ///
     /// Deliberately not "it failed". The game may still be starting, and a launcher that announced a
@@ -153,6 +168,16 @@ impl AddonEvents {
         self.emit(AddonEvent::AlreadyRunning {
             program: program.to_path_buf(),
             pid,
+        });
+    }
+
+    /// Report that the game replaced itself, `from` the process the launch started `to` the copy
+    /// now running, with `not_loaded` naming what is therefore not inside it.
+    pub fn game_restarted(&self, from: i32, to: i32, not_loaded: Vec<String>) {
+        self.emit(AddonEvent::GameRestarted {
+            from,
+            to,
+            not_loaded,
         });
     }
 

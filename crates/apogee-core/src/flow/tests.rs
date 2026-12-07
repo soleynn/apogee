@@ -2772,6 +2772,9 @@ async fn companions_start_after_the_game_and_are_torn_down_when_it_exits() {
             },
             AddonCall::Started {
                 game_pid: std::process::id().cast_signed(),
+                replaced: None,
+                join_container: false,
+                settled: apogee_runtime::GameStart::Steady,
                 // Nothing redirected this launch, so there is no companion to confirm.
                 confirming: false,
                 count: 1,
@@ -3917,6 +3920,172 @@ async fn what_an_injectable_composes_reaches_the_spawn() {
     );
 }
 
+/// The companion start of one launch whose game's first moments came to `start`, on `runner`, with
+/// Dalamud composing the launch when `dalamud` is set and one host tool configured either way.
+async fn started_after(
+    start: apogee_runtime::GameStart,
+    runner: apogee_runtime::RunnerKind,
+    dalamud: bool,
+) -> AddonCall {
+    let h = harness_customized(false, |profile| {
+        profile.launch.dalamud = dalamud;
+        profile.external.push(
+            ExternalAddon::new(
+                absolute_fixture_path("tools/act/act.sh"),
+                vec![],
+                RunIn::Host,
+                Trigger::WithGame {
+                    keep_after_close: false,
+                },
+            )
+            .unwrap(),
+        );
+    });
+    let launch = Arc::new(
+        FakeLaunchBackend::exiting()
+            .on_runner(runner)
+            .starting(start),
+    );
+    let addons = Arc::new(if dalamud {
+        FakeAddons::new().inserting("--mode=entrypoint")
+    } else {
+        FakeAddons::new()
+    });
+    let ctx = context_with_addons(
+        &h,
+        Arc::new(FixtureTransport::new(play_then_current())),
+        Arc::new(FakePatchBackend::new()),
+        launch,
+        addons.clone(),
+        NOW,
+    );
+    run(ctx, play_no_otp(h.profile)).await;
+    addons
+        .calls()
+        .into_iter()
+        .find(|call| matches!(call, AddonCall::Started { .. }))
+        .expect("the companions were started")
+}
+
+/// The game a Dalamud launch started replaced itself under umu. The companions are aimed at the
+/// copy that is running, the backend is told which pid was replaced (which is what makes it say that
+/// Dalamud is not in this copy rather than wait for proof), and they enter the game's container
+/// through its process: the program umu's join goes through has left, and umu would start a second
+/// container.
+#[tokio::test]
+async fn companions_follow_a_game_that_replaced_itself_into_its_own_container() {
+    let resolved = crate::launch::fake::fake_game_pid();
+    let call = started_after(
+        apogee_runtime::GameStart::Restarted {
+            from: resolved,
+            to: resolved + 1,
+        },
+        apogee_runtime::RunnerKind::ProtonUmu,
+        true,
+    )
+    .await;
+    assert_eq!(
+        call,
+        AddonCall::Started {
+            game_pid: resolved + 1,
+            replaced: Some(resolved),
+            join_container: true,
+            settled: apogee_runtime::GameStart::Restarted {
+                from: resolved,
+                to: resolved + 1,
+            },
+            confirming: true,
+            count: 1,
+        }
+    );
+}
+
+/// Each half of the join decision on its own. A redirect alone already means umu's join has gone with
+/// the loader. A game that went with nothing in its place is left exactly as it was resolved, which
+/// is today's failure and not a restart. And on plain wine there is no container to enter: the
+/// prefix's own server is the session.
+#[tokio::test]
+async fn the_container_is_entered_only_where_umu_can_no_longer_join_it() {
+    let resolved = crate::launch::fake::fake_game_pid();
+    let umu = apogee_runtime::RunnerKind::ProtonUmu;
+    let wine = apogee_runtime::RunnerKind::Wine;
+    let restarted = apogee_runtime::GameStart::Restarted {
+        from: resolved,
+        to: resolved + 1,
+    };
+    let summary = |call: AddonCall| match call {
+        AddonCall::Started {
+            game_pid,
+            replaced,
+            join_container,
+            settled,
+            ..
+        } => (game_pid, replaced, join_container, settled),
+        other => panic!("{other:?}"),
+    };
+
+    let steady = apogee_runtime::GameStart::Steady;
+    let exited = apogee_runtime::GameStart::Exited;
+
+    let redirected = started_after(steady, umu, true).await;
+    assert_eq!(summary(redirected), (resolved, None, true, steady));
+
+    let plain = started_after(steady, umu, false).await;
+    assert_eq!(summary(plain), (resolved, None, false, steady));
+
+    // Not a restart, and not read as a steady game either: the backend is told it went.
+    let gone = started_after(exited, umu, false).await;
+    assert_eq!(summary(gone), (resolved, None, false, exited));
+
+    let on_wine = started_after(restarted, wine, true).await;
+    assert_eq!(
+        summary(on_wine),
+        (resolved + 1, Some(resolved), false, restarted)
+    );
+}
+
+/// A stop asked for while the game's first moments are watched: nothing is aimed at the game after
+/// it, so no access helper runs and no companion starts, and the game is stopped.
+#[tokio::test]
+async fn a_launch_stopped_while_the_game_settles_starts_no_companion() {
+    let h = harness_customized(false, |profile| {
+        profile.external.push(
+            ExternalAddon::new(
+                absolute_fixture_path("tools/act/act.sh"),
+                vec![],
+                RunIn::Host,
+                Trigger::WithGame {
+                    keep_after_close: false,
+                },
+            )
+            .unwrap(),
+        );
+    });
+    let launch = Arc::new(FakeLaunchBackend::running().stopped_while_settling());
+    let addons = Arc::new(FakeAddons::new());
+    let ctx = context_with_addons(
+        &h,
+        Arc::new(FixtureTransport::new(play_then_current())),
+        Arc::new(FakePatchBackend::new()),
+        launch.clone(),
+        addons.clone(),
+        NOW,
+    );
+
+    // The fake stops this token from inside the settle, as a Ctrl-C landing then would.
+    run_with_cancel(ctx, play_no_otp(h.profile), CancellationToken::new()).await;
+
+    assert!(
+        !addons
+            .calls()
+            .iter()
+            .any(|call| matches!(call, AddonCall::Started { .. })),
+        "{:?}",
+        addons.calls()
+    );
+    assert!(launch.was_killed(), "the game was left running");
+}
+
 /// Ctrl-C while the prefix is being created. Preparing it is the longest part of a first launch, so it
 /// is the phase a user is most likely to stop, and the runner reports it as a setup step that did not
 /// finish rather than as a stopped download. Read as a failure, the one thing a user does deliberately
@@ -4624,6 +4793,9 @@ async fn programs_start_after_the_game_and_ahead_of_the_users_own_tools() {
             },
             AddonCall::Started {
                 game_pid: std::process::id().cast_signed(),
+                replaced: None,
+                join_container: false,
+                settled: apogee_runtime::GameStart::Steady,
                 confirming: false,
                 count: 2,
             },

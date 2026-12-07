@@ -2048,18 +2048,56 @@ async fn launch_game(
             .iter()
             .any(|addon| addon.enabled() && addon.run_in() == apogee_addons::RunIn::Prefix);
     let shared_env = join_session(&mut plan, prepared.runner, in_prefix_companion);
+    // Read before the plan is handed over: a launch something redirected spawns a loader, not the
+    // game, and the loader leaves once the game is up.
+    let redirected = plan.supervised().is_some();
 
     emit(tx, FlowState::Launching);
     let handle = ctx.launch.launch(plan, cancel, tx).await?;
     tracing::debug!(pid = handle.game_pid(), "game process running");
     emit(tx, FlowState::Running);
 
+    // Before anything is aimed at the game: the client can end the copy that was started and bring
+    // up a fresh one on its own, and a companion aimed at the first copy misses the game the player
+    // is in. A launch with nothing to aim does not wait for the answer.
+    let targets_game = prepared_addons.confirming.is_some()
+        || prepared_addons.programs.any()
+        || profile
+            .external
+            .iter()
+            .any(apogee_addons::ExternalAddon::enabled);
+    let start = if targets_game {
+        settle_game(handle.as_ref(), cancel).await
+    } else {
+        apogee_runtime::GameStart::Steady
+    };
+    let replaced = matches!(start, apogee_runtime::GameStart::Restarted { .. });
+    // Under umu a companion joins the game's container through a service hosted by the program the
+    // container was started for. When that program is a loader, it leaves once the game is up, and
+    // when the game replaced itself the first copy has left; either way the service has gone with
+    // it, and umu would start the companion in a second container instead. The game's own process
+    // is the way in that lasts as long as the game.
+    let join_container =
+        prepared.runner == Some(apogee_runtime::RunnerKind::ProtonUmu) && (redirected || replaced);
+    // A stop asked for while the game's first moments were watched lands here with nothing aimed at
+    // the game yet, and nothing should be: no helper, no companion, only the game stopped.
+    if cancel.is_cancelled() {
+        handle.kill().await?;
+        emit(tx, FlowState::Exited);
+        return Ok(());
+    }
+
     // Started once the game is up, so a companion that looks for it finds it: the curated programs
     // that passed their gates first, then the user's own.
     let addons = ctx
         .addons
         .start(
-            handle.game_pid(),
+            crate::addons::StartedGame {
+                pid: handle.game_pid(),
+                join_container,
+                settled: start,
+                tracker: handle.tracker(),
+            },
             handle.prefix(),
             shared_env,
             prepared_addons.programs,
@@ -2119,6 +2157,38 @@ async fn launch_game(
     result?;
     emit(tx, FlowState::Exited);
     Ok(())
+}
+
+/// How the game's first moments went, for a launch about to aim companions at it.
+///
+/// Never a reason to fail the launch: a table that cannot be read, or a stop asked for while
+/// watching, leaves the game as it was resolved, and the supervision that follows handles either.
+async fn settle_game(
+    handle: &dyn crate::launch::GameHandle,
+    cancel: &CancellationToken,
+) -> apogee_runtime::GameStart {
+    match handle.settle(cancel).await {
+        Ok(start) => {
+            match start {
+                apogee_runtime::GameStart::Restarted { from, to, .. } => {
+                    tracing::info!(from, to, "the game replaced itself; following the new copy");
+                }
+                apogee_runtime::GameStart::Exited => {
+                    tracing::info!(
+                        "the game exited straight after starting, with nothing in its place"
+                    );
+                }
+                _ => {}
+            }
+            start
+        }
+        // A stop asked for while watching is the launch being torn down, which the caller handles.
+        Err(_) if cancel.is_cancelled() => apogee_runtime::GameStart::Steady,
+        Err(error) => {
+            tracing::warn!(%error, "the game's first moments could not be watched");
+            apogee_runtime::GameStart::Steady
+        }
+    }
 }
 
 /// Keep ACT's desktop entry in step with `profile`: installed from the copy in `prefix` while the

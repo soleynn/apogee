@@ -83,6 +83,8 @@ mod exec;
 #[cfg(target_os = "linux")]
 mod extract;
 mod flatpak;
+#[cfg(target_os = "linux")]
+mod follow;
 mod hive;
 #[cfg(target_os = "linux")]
 mod install;
@@ -92,6 +94,7 @@ mod metadata;
 mod plan;
 mod progress;
 mod registry;
+mod restart;
 #[cfg(target_os = "linux")]
 mod runner_log;
 #[cfg(target_os = "linux")]
@@ -139,6 +142,8 @@ pub use hive::RegistryEffect;
 pub use metadata::{
     DxvkRef, InstalledComponent, PREFIX_JSON, PrefixMetadata, RunnerRef, SetupRecord,
 };
+#[cfg(not(target_os = "linux"))]
+pub use non_linux::GameTracker;
 #[cfg(all(not(target_os = "linux"), not(target_os = "windows")))]
 pub use non_linux::game_running;
 #[cfg(not(target_os = "linux"))]
@@ -150,6 +155,9 @@ pub use non_linux::{GameExit, GameSession};
 pub use plan::{LaunchPlan, Prefix, RunnerHandle};
 pub use progress::{ProgramStatus, Progress, RuntimeEvent};
 pub use registry::{RegistryDelete, RegistryEdit, RegistryValue};
+pub use restart::GameStart;
+#[cfg(target_os = "linux")]
+pub use session::GameTracker;
 #[cfg(target_os = "linux")]
 pub use session::{GameExit, GameSession};
 #[cfg(unix)]
@@ -240,6 +248,18 @@ pub fn running_game(game_root: &Path) -> Result<Option<RunningGame>, RuntimeErro
         })
 }
 
+/// The longest the game's first moments can take to be decided: the loader's own bound, then the
+/// wait for a replacement and for two candidates to narrow, with room for the reads between.
+#[cfg(target_os = "linux")]
+const SETTLE_LONGEST: std::time::Duration = std::time::Duration::from_secs(16);
+
+/// The file name a program is named by, in either spelling a plan carries: a host path or a Windows
+/// one.
+#[cfg(target_os = "linux")]
+fn program_basename(program: &str) -> &str {
+    program.rsplit(['/', '\\']).next().unwrap_or(program)
+}
+
 /// Reap the spawned program in the background and report its status on `progress`.
 ///
 /// The task holds its own [`Progress`] clone until the program exits, so the event stream stays
@@ -252,12 +272,30 @@ pub fn running_game(game_root: &Path) -> Result<Option<RunningGame>, RuntimeErro
 // read is dropped rather than held for: what it answers is whether the companion loaded, which is
 // worth acting on while the session runs and worth nothing once it is over.
 #[cfg(target_os = "linux")]
-fn report_launch_program(mut child: tokio::process::Child, program: String, progress: Progress) {
+//
+// Held, once the program has exited, until the game's first moments are decided (or for as long as
+// they can take): a loader that gives up on a copy of the game that replaced itself exits non-zero,
+// and that report has to say it belongs to the restart or it reads as a second, unexplained failure.
+fn report_launch_program(
+    mut child: tokio::process::Child,
+    program: String,
+    progress: Progress,
+    mut settled: tokio::sync::watch::Receiver<Option<bool>>,
+) {
     tokio::spawn(async move {
         match child.wait().await {
             Ok(status) => match ProgramStatus::from_exit(status) {
                 Some(status) => {
-                    progress.emit(RuntimeEvent::LaunchProgramExited { program, status });
+                    let decided =
+                        tokio::time::timeout(SETTLE_LONGEST, settled.wait_for(Option::is_some))
+                            .await;
+                    let game_restarted =
+                        matches!(decided, Ok(Ok(ref value)) if **value == Some(true));
+                    progress.emit(RuntimeEvent::LaunchProgramExited {
+                        program,
+                        status,
+                        game_restarted,
+                    });
                 }
                 // Unreachable: `wait` resolves only for a process that exited or was signalled. Said
                 // out loud rather than assumed, because the alternative is silence in the one place
@@ -781,16 +819,29 @@ impl Runtime {
         match resolved {
             Ok(pid) => {
                 progress.emit(RuntimeEvent::GameResolved { pid });
+                let (settled, settled_rx) = tokio::sync::watch::channel(None);
                 // A plan that names another process to supervise is one something redirected, so the
                 // program that was spawned is a loader whose exit status is the only report it makes.
                 // Otherwise the spawned process is the runner's own loader: its job ends the moment the
                 // game is up and its status says nothing, so it is dropped and tokio reaps it.
                 if plan.supervised().is_some() {
-                    report_launch_program(child, program.clone(), progress.clone());
+                    report_launch_program(child, program.clone(), progress.clone(), settled_rx);
                 } else {
                     drop(child);
                 }
-                Ok(GameSession::new(pid, basename.to_owned(), prefix.clone()))
+                // A loader that starts the game beside itself runs under its own executable's name,
+                // which is what tells the game's first moments apart from a handoff (see
+                // `GameSession::settle`).
+                let loader = plan
+                    .supervised()
+                    .map(|_| program_basename(&program).to_owned());
+                Ok(GameSession::new(
+                    pid,
+                    basename,
+                    prefix.clone(),
+                    loader,
+                    settled,
+                ))
             }
             Err(e) => {
                 let _ = child.start_kill();
@@ -1258,6 +1309,12 @@ mod non_linux {
             self
         }
 
+        /// Enter the game's container (see the Linux implementation).
+        #[must_use]
+        pub fn joining(self, _game_pid: i32) -> Self {
+            self
+        }
+
         /// Always `None` on this target: the stand-in keeps no prefix.
         #[must_use]
         pub fn prefix(&self) -> Option<&crate::Prefix> {
@@ -1331,6 +1388,37 @@ mod non_linux {
     #[non_exhaustive]
     pub struct GameExit {}
 
+    /// A handle on where a session's game is now (see the Linux implementation). Uninhabited
+    /// here: no target but Linux follows the game.
+    #[derive(Clone)]
+    pub struct GameTracker(std::convert::Infallible);
+
+    impl GameTracker {
+        /// The pid currently tracked.
+        #[must_use]
+        pub fn pid(&self) -> i32 {
+            match self.0 {}
+        }
+
+        /// When the tracked process started.
+        #[must_use]
+        pub fn started(&self) -> Option<u64> {
+            match self.0 {}
+        }
+
+        /// Where the game is now.
+        #[must_use]
+        pub fn refresh(&self) -> Option<i32> {
+            match self.0 {}
+        }
+    }
+
+    impl std::fmt::Debug for GameTracker {
+        fn fmt(&self, _f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            match self.0 {}
+        }
+    }
+
     /// A supervised game process.
     ///
     /// Constructed only by the Linux launch path; here it is uninhabited, because launch returns
@@ -1351,6 +1439,17 @@ mod non_linux {
         /// The prefix the game runs in.
         #[must_use]
         pub fn prefix(&self) -> &crate::Prefix {
+            match self.0 {}
+        }
+
+        /// Watch the game through its first moments.
+        ///
+        /// # Errors
+        /// Unreachable: no value of this type exists on this target.
+        pub async fn settle(
+            &self,
+            _cancel: &tokio_util::sync::CancellationToken,
+        ) -> Result<crate::GameStart, crate::RuntimeError> {
             match self.0 {}
         }
 

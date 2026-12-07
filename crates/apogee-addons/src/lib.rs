@@ -451,6 +451,19 @@ pub enum AddonError {
         /// Its exit status, `None` when it was ended by a signal.
         exit: Option<i32>,
     },
+    /// A program's game-access helper was ended from outside before it could report, twice.
+    ///
+    /// Its own variant rather than [`Self::GameAccessFailed`]: the helper said nothing about the
+    /// game, it was stopped (a signal, or the container it ran in going away under it), so the grant
+    /// is unknown rather than refused. It was run a second time before this was reported.
+    #[error("the game-access helper for {program} was stopped before it finished, twice")]
+    #[non_exhaustive]
+    GameAccessInterrupted {
+        /// The program whose row names the helper.
+        program: String,
+        /// How the second run ended: `None` for a signal, or the status a launcher relays one as.
+        exit: Option<i32>,
+    },
     /// A program's game-access helper did not finish in time and was stopped.
     #[error("the game-access helper for {program} did not finish within {after:?}")]
     #[non_exhaustive]
@@ -1035,22 +1048,25 @@ impl Addons {
     /// from .NET's process list. A program that reads the game names a helper in its row that restores
     /// that right for the game's own user. The helper finds the game by its image name among the
     /// session's processes, since the pid known here is the host's and wine numbers the game
-    /// differently, and touches nothing else. It runs with the game's launch environment, so under umu it joins the game's
-    /// container rather than starting a second one. Each helper is a file the program's pinned steps
-    /// placed, and the gates re-hashed it moments earlier.
+    /// differently, and touches nothing else. It is placed exactly as the companions are: with the
+    /// game's launch environment, and inside the game's container through its process when `game`
+    /// [joins it](GameContext::joins_container), so the grant lands on the process the game is now
+    /// rather than in a second container. A helper stopped from outside before it answers is run once
+    /// more. Each helper is a file the program's pinned steps placed, and the gates re-hashed it
+    /// moments earlier.
     ///
     /// # Errors
     /// [`AddonError::PrefixRequired`] or [`AddonError::ProgramPrefixMismatch`] as
     /// [`ProgramPlan::companions`] raises them, [`AddonError::ExternalSpawn`] if a helper cannot be
     /// started, [`AddonError::GameAccessFailed`] or [`AddonError::GameAccessTimedOut`] if one does not
-    /// report success, and [`AddonError::Cancelled`] if `cancel` fires while one runs.
+    /// report success, [`AddonError::GameAccessInterrupted`] if one is stopped from outside on both
+    /// runs, and [`AddonError::Cancelled`] if `cancel` fires while one runs.
     pub async fn grant_game_access(
         &self,
         plan: &ProgramPlan,
         game: &GameContext,
         cancel: &tokio_util::sync::CancellationToken,
     ) -> Result<usize> {
-        const ALLOWED: std::time::Duration = std::time::Duration::from_secs(45);
         let helpers = plan.game_access();
         let Some((first, helper)) = helpers.first() else {
             return Ok(0);
@@ -1069,43 +1085,17 @@ impl Addons {
         }
         for (program, helper) in &helpers {
             let path = prefix.drive_c().join(helper);
-            let spec = apogee_runtime::CompanionSpec::in_prefix(&path, Vec::new(), prefix)
-                .env(game.launch_env().clone());
-            let mut child = self.runtime.spawn_companion(&spec).map_err(|source| {
-                AddonError::ExternalSpawn {
-                    program: path.clone(),
-                    source: Box::new(source),
-                }
-            })?;
-            let outcome = tokio::select! {
-                outcome = tokio::time::timeout(ALLOWED, child.wait()) => outcome,
-                () = cancel.cancelled() => {
-                    let _ = child.stop(std::time::Duration::from_secs(2)).await;
-                    return Err(AddonError::Cancelled);
-                }
+            // Placed like the companions it is run for, so under a container it reaches the game the
+            // companions will, and the grant lands on the process the game is now.
+            let place = || {
+                game.place(apogee_runtime::CompanionSpec::in_prefix(
+                    &path,
+                    Vec::new(),
+                    prefix,
+                ))
+                .env(game.launch_env().clone())
             };
-            match outcome {
-                Ok(Ok(exit)) if exit.code == Some(0) => {}
-                Ok(Ok(exit)) => {
-                    return Err(AddonError::GameAccessFailed {
-                        program: (*program).to_owned(),
-                        exit: exit.code,
-                    });
-                }
-                Ok(Err(source)) => {
-                    return Err(AddonError::ExternalSpawn {
-                        program: path,
-                        source: Box::new(source),
-                    });
-                }
-                Err(_) => {
-                    let _ = child.stop(std::time::Duration::from_secs(2)).await;
-                    return Err(AddonError::GameAccessTimedOut {
-                        program: (*program).to_owned(),
-                        after: ALLOWED,
-                    });
-                }
-            }
+            run_access_helper(&self.runtime, place, &path, program, cancel).await?;
         }
         Ok(helpers.len())
     }
@@ -1277,5 +1267,86 @@ impl Addons {
         events: &AddonEvents,
     ) -> AddonSession {
         external::start(&self.runtime, addons, game, events).await
+    }
+}
+
+/// How long a game-access helper is given to report.
+const ACCESS_ALLOWED: std::time::Duration = std::time::Duration::from_secs(45);
+
+/// How one run of a game-access helper ended, short of an error.
+enum HelperRun {
+    /// It reported access granted.
+    Granted,
+    /// Something outside ended it before it reported, with the status it was left with.
+    Interrupted(Option<i32>),
+}
+
+/// Whether a helper's exit is it having been ended from outside rather than having answered: a
+/// signal, or the status a launcher in front of it relays a hang-up, interrupt, kill or termination
+/// as (128 plus the signal).
+const fn ended_from_outside(code: Option<i32>) -> bool {
+    matches!(code, None | Some(129 | 130 | 137 | 143))
+}
+
+/// Run one game-access helper to its answer, and once more if something outside ended the first run.
+///
+/// A helper stopped mid-run said nothing about the game. The one case seen live is the container it
+/// joined being torn down around it when the program hosting the join left. `place` builds the run
+/// each time, so the second is placed against where the game is then, not where it was for the
+/// first. A helper that answers, either way, is not run again.
+pub(crate) async fn run_access_helper(
+    runtime: &apogee_runtime::Runtime,
+    place: impl Fn() -> apogee_runtime::CompanionSpec,
+    helper: &std::path::Path,
+    program: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<()> {
+    let mut last = None;
+    for _ in 0..2 {
+        match run_access_helper_once(runtime, &place(), helper, program, cancel).await? {
+            HelperRun::Granted => return Ok(()),
+            HelperRun::Interrupted(exit) => last = exit,
+        }
+    }
+    Err(AddonError::GameAccessInterrupted {
+        program: program.to_owned(),
+        exit: last,
+    })
+}
+
+async fn run_access_helper_once(
+    runtime: &apogee_runtime::Runtime,
+    spec: &apogee_runtime::CompanionSpec,
+    helper: &std::path::Path,
+    program: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<HelperRun> {
+    let spawn_failed = |source| AddonError::ExternalSpawn {
+        program: helper.to_path_buf(),
+        source: Box::new(source),
+    };
+    let mut child = runtime.spawn_companion(spec).map_err(spawn_failed)?;
+    let outcome = tokio::select! {
+        outcome = tokio::time::timeout(ACCESS_ALLOWED, child.wait()) => outcome,
+        () = cancel.cancelled() => {
+            let _ = child.stop(std::time::Duration::from_secs(2)).await;
+            return Err(AddonError::Cancelled);
+        }
+    };
+    match outcome {
+        Ok(Ok(exit)) if exit.code == Some(0) => Ok(HelperRun::Granted),
+        Ok(Ok(exit)) if ended_from_outside(exit.code) => Ok(HelperRun::Interrupted(exit.code)),
+        Ok(Ok(exit)) => Err(AddonError::GameAccessFailed {
+            program: program.to_owned(),
+            exit: exit.code,
+        }),
+        Ok(Err(source)) => Err(spawn_failed(source)),
+        Err(_) => {
+            let _ = child.stop(std::time::Duration::from_secs(2)).await;
+            Err(AddonError::GameAccessTimedOut {
+                program: program.to_owned(),
+                after: ACCESS_ALLOWED,
+            })
+        }
     }
 }

@@ -47,7 +47,9 @@ apogee-fetch = { path = "../apogee-fetch" }
 tempfile = { workspace = true }
 serial_test = { workspace = true }
 insta = { workspace = true }
-tokio = { workspace = true }
+# test-util adds paused virtual time, so following a game through its first seconds is tested without
+# waiting them out.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-util = { workspace = true }
 
 # The extraction integration tests build fixture archives in-process (encode side of the decoders).
