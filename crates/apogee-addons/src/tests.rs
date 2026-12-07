@@ -226,6 +226,20 @@ frozen!(
             },
             "act was checked in \"/tmp/a\", but the game is running in \"/tmp/b\"",
         ),
+        AddonError::GameAccessFailed { .. } => (
+            AddonError::GameAccessFailed {
+                program: "act".to_owned(),
+                exit: Some(3),
+            },
+            "the game-access helper for act exited with Some(3)",
+        ),
+        AddonError::GameAccessTimedOut { .. } => (
+            AddonError::GameAccessTimedOut {
+                program: "act".to_owned(),
+                after: std::time::Duration::from_secs(45),
+            },
+            "the game-access helper for act did not finish within 45s",
+        ),
         AddonError::HostNotAllowed { .. } => (
             AddonError::HostNotAllowed {
                 injectable: "Dalamud".to_owned(),

@@ -220,6 +220,8 @@ pub struct PlannedProgram {
     trigger: crate::Trigger,
     env: BTreeMap<String, String>,
     evidence: Option<(PathBuf, Duration, Option<String>)>,
+    /// The helper to run before it, relative to the prefix's `C:`.
+    game_access: Option<PathBuf>,
 }
 
 /// The enabled programs that may start with this launch, decided before the game is spawned.
@@ -294,6 +296,24 @@ impl ProgramPlan {
                 .curated_as(&program.name))
             })
             .collect()
+    }
+
+    /// The access helpers the planned programs ask for, each once, relative to the prefix's `C:`.
+    pub(crate) fn game_access(&self) -> Vec<(&str, &Path)> {
+        let mut seen: Vec<(&str, &Path)> = Vec::new();
+        for program in &self.planned {
+            if let Some(helper) = &program.game_access
+                && !seen.iter().any(|(_, path)| *path == helper.as_path())
+            {
+                seen.push((program.name.as_str(), helper.as_path()));
+            }
+        }
+        seen
+    }
+
+    /// The prefix the plan was gated against.
+    pub(crate) fn prefix(&self) -> &Path {
+        &self.prefix
     }
 
     /// What to watch for each planned program's proof that it came up, counting writes after `since`.
@@ -480,15 +500,24 @@ fn gate(
         .collect();
     let expected = record::expected(records, &row.name, &row.version, &pinned)
         .map_err(|reason| SkipReason::NoInstallRecord { reason })?;
-    let start_key = start
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/");
-    if !expected.contains_key(&start_key) {
-        return Err(SkipReason::NoInstallRecord {
-            reason: format!("{start_key} is not a file its steps placed"),
-        });
+    let game_access = row
+        .game_access
+        .as_ref()
+        .map(|helper| under_drive_c(prefix, helper, &row.name).map_err(unresolved))
+        .transpose()?;
+    // Both run with the launcher's say-so, so both must be files the pinned steps placed, which is
+    // what makes the change check below cover them.
+    for placed in std::iter::once(&start).chain(game_access.as_ref()) {
+        let key = placed
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy())
+            .collect::<Vec<_>>()
+            .join("/");
+        if !expected.contains_key(&key) {
+            return Err(SkipReason::NoInstallRecord {
+                reason: format!("{key} is not a file its steps placed"),
+            });
+        }
     }
     let drive_c = prefix.drive_c();
     if let Some(path) = record::first_changed(&drive_c, &expected) {
@@ -540,5 +569,6 @@ fn gate(
         trigger: row.start.trigger,
         env: row.start.env.clone(),
         evidence,
+        game_access,
     })
 }
