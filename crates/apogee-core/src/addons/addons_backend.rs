@@ -182,6 +182,14 @@ impl AddonBackend for AddonsBackend {
         let session = match game {
             Ok(game) => {
                 let (plan, program_evidence) = programs.into_parts();
+                // Before any of them starts: a program that reads the game needs the access the game
+                // withholds. A helper that fails is reported and the programs start anyway, since
+                // whatever they can still do is better than not starting them.
+                if let Some(plan) = &plan
+                    && let Err(err) = self.addons.grant_game_access(plan, &game, cancel).await
+                {
+                    report_program_failure(events, &err);
+                }
                 // Built from the game's own context, never from a fresh prefix handle, so a program
                 // can only be started into the session the game is running in.
                 let mut list = match plan.map(|plan| plan.companions(&game)) {
@@ -259,11 +267,13 @@ fn all_started(session: &AddonSession, curated: usize) -> bool {
 fn report_program_failure(events: &UnboundedSender<Event>, err: &AddonError) {
     tracing::warn!(
         reason = err.chain(),
-        "curated programs could not be started"
+        "a curated program's launch step failed"
     );
     let _ = events.send(Event::Setup(SetupEvent::Failed {
         what: match err {
-            AddonError::ProgramPrefixMismatch { program, .. } => program.clone(),
+            AddonError::ProgramPrefixMismatch { program, .. }
+            | AddonError::GameAccessFailed { program, .. }
+            | AddonError::GameAccessTimedOut { program, .. } => program.clone(),
             _ => "programs".to_owned(),
         },
         reason: err.chain(),

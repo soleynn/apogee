@@ -441,6 +441,25 @@ pub enum AddonError {
         #[source]
         source: Box<apogee_runtime::RuntimeError>,
     },
+    /// A program's game-access helper ran but did not report access granted, so the program would
+    /// not be able to read the game. The program is still started; whatever it reads is what it can.
+    #[error("the game-access helper for {program} exited with {exit:?}")]
+    #[non_exhaustive]
+    GameAccessFailed {
+        /// The program whose row names the helper.
+        program: String,
+        /// Its exit status, `None` when it was ended by a signal.
+        exit: Option<i32>,
+    },
+    /// A program's game-access helper did not finish in time and was stopped.
+    #[error("the game-access helper for {program} did not finish within {after:?}")]
+    #[non_exhaustive]
+    GameAccessTimedOut {
+        /// The program whose row names the helper.
+        program: String,
+        /// How long it was given.
+        after: std::time::Duration,
+    },
     /// A backup, restore or prune was refused. See [`BackupError`] for which way.
     // Transparent for the same reason as `Manifest`, and one more: this arm carries all three of
     // capture, restore and pruning, so any outer sentence naming one is wrong about the other two.
@@ -1007,6 +1026,88 @@ impl Addons {
             program::record::forget(&dir, &step.verb.name)?;
         }
         Ok(true)
+    }
+
+    /// Run each planned program's game-access helper in the game's session, one at a time, and wait
+    /// for it, before any companion starts. Returns how many ran.
+    ///
+    /// The game denies other processes the right to write into it, which under wine also hides it
+    /// from .NET's process list. A program that reads the game names a helper in its row that restores
+    /// that right for the game's own user. The helper finds the game by its image name among the
+    /// session's processes, since the pid known here is the host's and wine numbers the game
+    /// differently, and touches nothing else. It runs with the game's launch environment, so under umu it joins the game's
+    /// container rather than starting a second one. Each helper is a file the program's pinned steps
+    /// placed, and the gates re-hashed it moments earlier.
+    ///
+    /// # Errors
+    /// [`AddonError::PrefixRequired`] or [`AddonError::ProgramPrefixMismatch`] as
+    /// [`ProgramPlan::companions`] raises them, [`AddonError::ExternalSpawn`] if a helper cannot be
+    /// started, [`AddonError::GameAccessFailed`] or [`AddonError::GameAccessTimedOut`] if one does not
+    /// report success, and [`AddonError::Cancelled`] if `cancel` fires while one runs.
+    pub async fn grant_game_access(
+        &self,
+        plan: &ProgramPlan,
+        game: &GameContext,
+        cancel: &tokio_util::sync::CancellationToken,
+    ) -> Result<usize> {
+        const ALLOWED: std::time::Duration = std::time::Duration::from_secs(45);
+        let helpers = plan.game_access();
+        let Some((first, helper)) = helpers.first() else {
+            return Ok(0);
+        };
+        let Some(prefix) = game.prefix() else {
+            return Err(AddonError::PrefixRequired {
+                program: helper.to_path_buf(),
+            });
+        };
+        if prefix.path() != plan.prefix() {
+            return Err(AddonError::ProgramPrefixMismatch {
+                program: (*first).to_owned(),
+                gated: plan.prefix().to_path_buf(),
+                game: prefix.path().to_path_buf(),
+            });
+        }
+        for (program, helper) in &helpers {
+            let path = prefix.drive_c().join(helper);
+            let spec = apogee_runtime::CompanionSpec::in_prefix(&path, Vec::new(), prefix)
+                .env(game.launch_env().clone());
+            let mut child = self.runtime.spawn_companion(&spec).map_err(|source| {
+                AddonError::ExternalSpawn {
+                    program: path.clone(),
+                    source: Box::new(source),
+                }
+            })?;
+            let outcome = tokio::select! {
+                outcome = tokio::time::timeout(ALLOWED, child.wait()) => outcome,
+                () = cancel.cancelled() => {
+                    let _ = child.stop(std::time::Duration::from_secs(2)).await;
+                    return Err(AddonError::Cancelled);
+                }
+            };
+            match outcome {
+                Ok(Ok(exit)) if exit.code == Some(0) => {}
+                Ok(Ok(exit)) => {
+                    return Err(AddonError::GameAccessFailed {
+                        program: (*program).to_owned(),
+                        exit: exit.code,
+                    });
+                }
+                Ok(Err(source)) => {
+                    return Err(AddonError::ExternalSpawn {
+                        program: path,
+                        source: Box::new(source),
+                    });
+                }
+                Err(_) => {
+                    let _ = child.stop(std::time::Duration::from_secs(2)).await;
+                    return Err(AddonError::GameAccessTimedOut {
+                        program: (*program).to_owned(),
+                        after: ALLOWED,
+                    });
+                }
+            }
+        }
+        Ok(helpers.len())
     }
 
     /// Check, once the companions are up, that every one of them inside the prefix joined the

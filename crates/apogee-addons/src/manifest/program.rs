@@ -155,6 +155,10 @@ pub struct ProgramEntry {
     pub updater_keys: Vec<UpdaterKey>,
     /// Where it proves it came up, if it leaves any proof.
     pub evidence: Option<ProgramEvidence>,
+    /// A helper the launcher runs in the game's session, with no arguments, before starting the
+    /// program: the program needs access to the game process that the game does
+    /// not grant by default. A file the row's own steps place, under `C:\Apogee`.
+    pub game_access: Option<ComponentPath>,
 }
 
 impl ProgramEntry {
@@ -203,6 +207,8 @@ struct RawProgram {
     updater_keys: Vec<RawUpdaterKey>,
     #[serde(default)]
     evidence: Option<RawEvidence>,
+    #[serde(default)]
+    game_access: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -413,6 +419,10 @@ fn build_program(raw: RawProgram) -> Result<ProgramEntry, ManifestError> {
         .evidence
         .map(|evidence| build_evidence(&name, &evidence))
         .transpose()?;
+    let game_access = raw
+        .game_access
+        .map(|helper| owned_program(&name, &helper))
+        .transpose()?;
 
     Ok(ProgramEntry {
         name,
@@ -426,6 +436,7 @@ fn build_program(raw: RawProgram) -> Result<ProgramEntry, ManifestError> {
         start,
         updater_keys,
         evidence,
+        game_access,
     })
 }
 
@@ -465,15 +476,11 @@ fn build_step(raw: RawStep) -> Result<ProgramStep, ManifestError> {
     })
 }
 
-fn build_start(component: &str, raw: RawStart) -> Result<ProgramStart, ManifestError> {
-    let program = ComponentPath::parse_rooted(&raw.program, component)?;
-    let bad = |reason: &'static str| ManifestError::BadPath {
-        component: component.to_owned(),
-        path: raw.program.clone(),
-        reason,
-    };
-    // Under the launcher's own directory and nowhere else, so a copy the user installed at the
-    // program's usual place is neither overwritten by an install nor mistaken for the pinned one.
+/// A program the launcher runs, which must sit under the launcher's own directory and nowhere else,
+/// so a copy the user installed at the program's usual place is neither overwritten by an install nor
+/// mistaken for the pinned one.
+fn owned_program(component: &str, raw: &str) -> Result<ComponentPath, ManifestError> {
+    let program = ComponentPath::parse_rooted(raw, component)?;
     let owned = program.root() == PathRoot::DriveC
         && program
             .as_path()
@@ -481,8 +488,17 @@ fn build_start(component: &str, raw: RawStart) -> Result<ProgramStart, ManifestE
             .next()
             .is_some_and(|first| first.as_os_str().eq_ignore_ascii_case("Apogee"));
     if !owned || program.as_path().components().count() < 2 {
-        return Err(bad("a program starts from under C:\\Apogee"));
+        return Err(ManifestError::BadPath {
+            component: component.to_owned(),
+            path: raw.to_owned(),
+            reason: "a program starts from under C:\\Apogee",
+        });
     }
+    Ok(program)
+}
+
+fn build_start(component: &str, raw: RawStart) -> Result<ProgramStart, ManifestError> {
+    let program = owned_program(component, &raw.program)?;
     if raw.args.iter().any(|arg| arg.contains('\0')) {
         return Err(unknown(component, "argument", "one carrying a null byte"));
     }
@@ -604,6 +620,18 @@ pub(crate) mod tests {
             "programs": programs,
         });
         ComponentManifest::from_json_bytes(json.to_string().as_bytes()).expect("parses")
+    }
+
+    /// A game-access helper is held to the start program's place: under the launcher's directory.
+    #[test]
+    fn a_game_access_helper_outside_the_launchers_directory_refuses_the_row() {
+        for outside in ["Windows/System32/cmd.exe", "{appdata}/x.exe", "Apogee"] {
+            let mut row = act_row("https://example.invalid/act.zip", PIN);
+            row["game_access"] = serde_json::json!(outside);
+            let manifest = with_programs(&[row]);
+            assert!(manifest.program("act").is_none(), "{outside}");
+            assert_eq!(manifest.refused_programs.len(), 1, "{outside}");
+        }
     }
 
     /// A winetricks step is a program's alone, names a plain verb, and must say which files prove it.

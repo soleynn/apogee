@@ -263,6 +263,33 @@ async fn a_program_not_enabled_contacts_nothing_and_is_not_planned() {
 /// Each gate, on an otherwise good install: a game version or runner the row was never validated on,
 /// a placed byte flipped, the updater switched back on, and an install recorded at another version
 /// of the row. Each leaves the program out of the plan with its own reason and a caveat said aloud.
+/// A game-access helper runs with the launcher's say-so, so it is held to the start program's rule:
+/// a file the row's pinned steps placed, or the program does not start.
+#[cfg_attr(not(target_os = "linux"), ignore = "placing files is Linux-only")]
+#[tokio::test]
+async fn a_game_access_helper_must_be_a_file_the_steps_placed() {
+    let (server, pin) = served("False").await;
+    let dir = tempfile::tempdir().unwrap();
+    let prefix = scratch(dir.path());
+    let addons = addons(dir.path());
+
+    let mut placed = act(&server, &pin);
+    placed["game_access"] = placed["start"]["program"].clone();
+    let manifest = manifest_with(&[placed]);
+    install(&addons, &manifest, &prefix).await;
+    let plan = gates(&addons, &manifest, &prefix);
+    assert_eq!(plan.planned().len(), 1, "{plan:?}");
+    assert_eq!(plan.game_access().len(), 1);
+
+    let mut missing = act(&server, &pin);
+    missing["game_access"] = serde_json::json!("Apogee/ACT/not-placed.exe");
+    let manifest = manifest_with(&[missing]);
+    assert!(matches!(
+        only_skip(&gates(&addons, &manifest, &prefix)),
+        SkipReason::NoInstallRecord { reason } if reason.contains("not-placed.exe")
+    ));
+}
+
 #[cfg_attr(not(target_os = "linux"), ignore = "placing files is Linux-only")]
 #[tokio::test]
 async fn every_gate_keeps_a_program_out_of_the_plan_for_its_own_reason() {
