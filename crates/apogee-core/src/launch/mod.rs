@@ -195,19 +195,21 @@ pub(crate) trait LaunchBackend: Send + Sync {
         events: &UnboundedSender<Event>,
     ) -> Result<Box<dyn GameHandle>, CoreError>;
 
-    /// What a program started now in `prefix` has to carry to join the session of the game running
-    /// there as `game_pid` on the host, rather than start a second wine session beside it.
-    ///
-    /// # Errors
-    /// [`CoreError::SessionNotJoinable`] when the game's session is one nothing can join, such as a
-    /// container started without the service a later program enters it through.
-    async fn joining_env(
-        &self,
-        _prefix: &apogee_runtime::Prefix,
-        _game_pid: i32,
-    ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
-        Ok(std::collections::BTreeMap::new())
+    /// How a program started now in `prefix` joins the session of the game running there as
+    /// `game_pid` on the host, rather than start a second wine session beside it.
+    async fn joining(&self, _prefix: &apogee_runtime::Prefix, _game_pid: i32) -> Joining {
+        Joining::default()
     }
+}
+
+/// How a program started beside a running game joins that game's wine session.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Joining {
+    /// What the program's start has to carry.
+    pub(crate) env: std::collections::BTreeMap<String, String>,
+    /// Whether the program enters the game's container through the game's own process, rather than
+    /// through the service the container's first program hosts.
+    pub(crate) through_game: bool,
 }
 
 #[cfg(test)]

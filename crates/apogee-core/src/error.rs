@@ -115,10 +115,6 @@ pub enum CoreError {
     /// Opening a program into the game needs the game running.
     #[error("the game is not running")]
     GameNotRunning,
-    /// The running game's session cannot take another program in. Restarting the game with a
-    /// program installed to open later makes it joinable.
-    #[error("the running game's session cannot be joined")]
-    SessionNotJoinable,
 }
 
 fn not_installed(missing: Option<&[String]>) -> String {

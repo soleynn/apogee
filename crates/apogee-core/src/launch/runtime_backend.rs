@@ -13,7 +13,7 @@ use tokio::sync::mpsc::{self, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use super::{Examined, GameHandle, LaunchBackend, PrefixRequest, Prepared};
+use super::{Examined, GameHandle, Joining, LaunchBackend, PrefixRequest, Prepared};
 use crate::command::{Event, LaunchProgramExit, Progress as CoreProgress};
 use crate::error::CoreError;
 
@@ -295,32 +295,23 @@ impl LaunchBackend for RuntimeLauncher {
         Ok(prepared)
     }
 
-    async fn joining_env(
-        &self,
-        prefix: &Prefix,
-        game_pid: i32,
-    ) -> Result<std::collections::BTreeMap<String, String>, CoreError> {
+    async fn joining(&self, prefix: &Prefix, game_pid: i32) -> Joining {
         if prefix.runner().kind() == RunnerKind::ProtonUmu {
-            // The game's container takes a later program in through a service it registers on the
-            // session bus, which it does only when it was started joinable.
-            if !session_bus_present(&session_bus_name(prefix.path())).await {
-                return Err(CoreError::SessionNotJoinable);
-            }
-            return Ok(std::collections::BTreeMap::from([(
-                "UMU_CONTAINER_NSENTER".to_owned(),
-                "1".to_owned(),
-            )]));
+            return container_joining(session_bus_present(&session_bus_name(prefix.path())).await);
         }
         // Plain wine shares a session through the prefix's server, which a program reaches only with
         // the same synchronization choice the game was started with: read it off the game itself.
         let environ = std::fs::read(format!("/proc/{game_pid}/environ")).unwrap_or_default();
-        Ok(environ
-            .split(|&byte| byte == 0)
-            .filter_map(|entry| std::str::from_utf8(entry).ok())
-            .filter_map(|entry| entry.split_once('='))
-            .filter(|(name, _)| matches!(*name, "WINEFSYNC" | "WINEESYNC"))
-            .map(|(name, value)| (name.to_owned(), value.to_owned()))
-            .collect())
+        Joining {
+            env: environ
+                .split(|&byte| byte == 0)
+                .filter_map(|entry| std::str::from_utf8(entry).ok())
+                .filter_map(|entry| entry.split_once('='))
+                .filter(|(name, _)| matches!(*name, "WINEFSYNC" | "WINEESYNC"))
+                .map(|(name, value)| (name.to_owned(), value.to_owned()))
+                .collect(),
+            through_game: false,
+        }
     }
 
     async fn check_prefix(
@@ -512,6 +503,31 @@ fn session_bus_name(path: &std::path::Path) -> String {
     format!("com.steampowered.App{hex}")
 }
 
+/// How a program joins a game running in umu's container, given whether the container's service is
+/// on the session bus.
+///
+/// The service is hosted by the program the container was started for. While it is up, umu joins
+/// through it. It goes when that program does, which is at once when a loader started the game and
+/// left, and whenever the game replaced itself; it was never there for a game started with nothing
+/// to join. Asking umu to join then would start a second container, so the program enters through
+/// the game's own process instead, which works for as long as the game is running.
+fn container_joining(service_present: bool) -> Joining {
+    if service_present {
+        Joining {
+            env: std::collections::BTreeMap::from([(
+                "UMU_CONTAINER_NSENTER".to_owned(),
+                "1".to_owned(),
+            )]),
+            through_game: false,
+        }
+    } else {
+        Joining {
+            env: std::collections::BTreeMap::new(),
+            through_game: true,
+        }
+    }
+}
+
 /// Whether `name` is on the user's session bus. A bus that cannot be asked answers no.
 async fn session_bus_present(name: &str) -> bool {
     let name = name.to_owned();
@@ -659,6 +675,26 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
+
+    /// With the container's service up, umu joins through it.
+    #[test]
+    fn a_container_with_its_service_up_is_joined_through_umu() {
+        let joining = container_joining(true);
+        assert_eq!(
+            joining.env.get("UMU_CONTAINER_NSENTER").map(String::as_str),
+            Some("1")
+        );
+        assert!(!joining.through_game);
+    }
+
+    /// A loader that started the game and left takes the service with it. The program still joins,
+    /// through the game, and umu is not asked to: that would start a second container.
+    #[test]
+    fn a_container_whose_service_has_gone_is_entered_through_the_game() {
+        let joining = container_joining(false);
+        assert!(joining.through_game);
+        assert!(!joining.env.contains_key("UMU_CONTAINER_NSENTER"));
+    }
 
     /// The name must be umu's own derivation exactly, or a leftover container is never found.
     #[test]

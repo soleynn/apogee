@@ -122,7 +122,6 @@ impl StableCode for CoreError {
             Self::ProgramNotOpened { .. } => "err-program-not-opened",
             Self::ProgramNotInstalled { .. } => "err-program-not-installed",
             Self::GameNotRunning => "err-game-not-running",
-            Self::SessionNotJoinable => "err-session-not-joinable",
         }
     }
 }

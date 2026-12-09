@@ -287,7 +287,7 @@ impl AddonBackend for AddonsBackend {
         &self,
         game_pid: i32,
         prefix: Prefix,
-        shared_env: BTreeMap<String, String>,
+        joining: crate::launch::Joining,
         program: String,
         game_version: String,
         cancel: &CancellationToken,
@@ -315,7 +315,14 @@ impl AddonBackend for AddonsBackend {
             return Opened::NotStarted;
         }
         let game = match GameContext::in_prefix(game_pid, &prefix) {
-            Ok(game) => game.with_launch_env(shared_env),
+            Ok(game) => {
+                let game = game.with_launch_env(joining.env);
+                if joining.through_game {
+                    game.joining_container()
+                } else {
+                    game
+                }
+            }
             Err(err) => {
                 let _ = events.send(Event::Error(CoreError::Addons(err)));
                 return Opened::NotStarted;
