@@ -361,17 +361,16 @@ mod tests {
         }
     }
 
-    /// A new profile opens ACT only when asked, but one stored before the choice existed, with no
-    /// start recorded, keeps starting it with the game as it always did.
+    /// ACT opens only when asked, in a new profile and in a stored one that records no start.
     #[test]
-    fn act_opens_when_asked_unless_the_profile_predates_the_choice() {
+    fn act_opens_when_asked_by_default() {
         let new = LaunchSettings::default();
         assert_eq!(new.act_start, ProgramStart::WhenOpened);
 
         let mut stored = serde_json::to_value(&new).unwrap();
         stored.as_object_mut().unwrap().remove("act_start").unwrap();
         let old: LaunchSettings = serde_json::from_value(stored).unwrap();
-        assert_eq!(old.act_start, ProgramStart::WithGame);
+        assert_eq!(old.act_start, ProgramStart::WhenOpened);
     }
 
     fn profile() -> Profile {

@@ -208,9 +208,8 @@ pub struct LaunchSettings {
     /// profile. Whether it then starts with the game or only when the user opens it is
     /// [`LaunchSettings::act_start`].
     pub act: bool,
-    /// When an installed ACT starts. Absent is with the game, which is what a profile that had ACT on
-    /// before the choice existed did; a new profile opens it only when asked.
-    #[serde(default = "ProgramStart::before_the_choice")]
+    /// When an installed ACT starts. Absent is the default: only when the user opens it.
+    #[serde(default)]
     pub act_start: ProgramStart,
 }
 
@@ -225,14 +224,6 @@ pub enum ProgramStart {
     /// It starts only when the user opens it, into the session of a game that is already running.
     #[default]
     WhenOpened,
-}
-
-impl ProgramStart {
-    /// What a stored profile with no start recorded meant: it was written before the choice existed,
-    /// when an installed program always started with the game.
-    fn before_the_choice() -> Self {
-        Self::WithGame
-    }
 }
 
 /// The service region a profile connects to.
