@@ -85,6 +85,13 @@ pub enum Command {
         profile: Uuid,
         action: PrefixAction,
     },
+    /// Install a program the profile has on into its prefix now, with no game around it, creating
+    /// the prefix if there is none yet, and give an application its desktop entry. What switching a
+    /// program on does next, so a program is ready the moment its box is ticked.
+    InstallProgram {
+        profile: Uuid,
+        program: crate::ProgramName,
+    },
     /// Open an installed program into the profile's game, which is already running, as the
     /// program's application-menu entry does. Starts no game: with none running it fails.
     OpenProgram {
@@ -194,6 +201,11 @@ impl fmt::Debug for Command {
             Command::Launch { profile } => {
                 f.debug_struct("Launch").field("profile", profile).finish()
             }
+            Command::InstallProgram { profile, program } => f
+                .debug_struct("InstallProgram")
+                .field("profile", profile)
+                .field("program", program)
+                .finish(),
             Command::OpenProgram { profile, program } => f
                 .debug_struct("OpenProgram")
                 .field("profile", profile)

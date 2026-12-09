@@ -101,6 +101,14 @@ pub enum CoreError {
     /// `program` only works loaded with the game, so it cannot be opened into one already running.
     #[error("{program} starts only with the game")]
     ProgramNotOpenable { program: String },
+    /// `program` was not installed. `missing` names the steps still missing afterwards; `None` is the
+    /// signed catalog being unreadable, so nothing could be installed. Why is on the event stream
+    /// before this.
+    #[error("{program} was not installed: {}", not_installed(missing.as_deref()))]
+    ProgramNotInstalled {
+        program: String,
+        missing: Option<Vec<String>>,
+    },
     /// `program` was not started; why is on the event stream before this.
     #[error("{program} was not started")]
     ProgramNotOpened { program: String },
@@ -111,6 +119,13 @@ pub enum CoreError {
     /// program installed to open later makes it joinable.
     #[error("the running game's session cannot be joined")]
     SessionNotJoinable,
+}
+
+fn not_installed(missing: Option<&[String]>) -> String {
+    match missing {
+        None => "no signed catalog could be read".to_owned(),
+        Some(steps) => format!("{} still missing", steps.join(", ")),
+    }
 }
 
 fn running_game_suffix(process: Option<&apogee_runtime::RunningGame>) -> String {

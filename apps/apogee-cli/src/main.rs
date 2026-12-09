@@ -625,8 +625,8 @@ enum ProgramAction {
     List(TargetArgs),
     /// Say what the signed catalog says about one program, and whether this profile runs it.
     Status(ProgramArgs),
-    /// Run it with the game from the next launch on. It is installed on that launch, or by a prefix
-    /// fix, not now.
+    /// Run it with the game from the next launch on, and install it into the profile's prefix now,
+    /// with no game needed. Dalamud is fetched by the launch that loads it instead.
     Enable(ProgramArgs),
     /// Stop running it. Its files, settings and logs stay in the prefix, and nothing contacts its
     /// sources while it is off. An application's menu entry and window rules go once no profile has
@@ -1337,6 +1337,36 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         Commands::Dalamud { action } => {
             dalamud(&core, action)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Program {
+            action: ProgramAction::Enable(args),
+        } => {
+            let profile = resolve_profile(&core, &args.target.profile)?;
+            let name = ProgramName::from(args.program);
+            let profile = core.enable_program(profile.id, name, ProgramConsent::granted())?;
+            println!("enabled {} for {}", name.key(), profile.name);
+            println!("{TRUST_SENTENCE}");
+            if name == ProgramName::Dalamud {
+                println!("it is installed on the next launch");
+                return Ok(ExitCode::SUCCESS);
+            }
+            // Installed now, so the program is ready, and an application is in the menu, before any
+            // game runs. It stays on if this fails; a launch or a prefix fix tries again.
+            let status = drive(
+                &core,
+                Command::InstallProgram {
+                    profile: profile.id,
+                    program: name,
+                },
+                event_format,
+            )
+            .await;
+            if status == ExitCode::SUCCESS {
+                println!("installed {}", name.key());
+            } else {
+                eprintln!("it stays enabled, and the next launch or prefix fix installs it");
+            }
+            Ok(status)
         }
         Commands::Program {
             action: ProgramAction::Open(args),
@@ -2121,9 +2151,8 @@ your files and your stored sign-in as Apogee itself.";
 
 /// The program switches, read from and written back to the profile that owns them.
 ///
-/// Switching one on or off installs and contacts nothing, exactly like the Dalamud toggle: a launch
-/// or a prefix fix is what installs it. Turning a companion on is the user's consent to run it,
-/// which typing the command is.
+/// Switching one off contacts nothing. Switching one on, which the dispatch drives because it
+/// streams an install, is the user's consent to run it, which typing the command is.
 async fn program(core: &Core, action: ProgramAction) -> Result<(), CliError> {
     match action {
         ProgramAction::List(args) => {
@@ -2153,15 +2182,6 @@ async fn program(core: &Core, action: ProgramAction) -> Result<(), CliError> {
             print_program_status(&setting);
             Ok(())
         }
-        ProgramAction::Enable(args) => {
-            let profile = resolve_profile(core, &args.target.profile)?;
-            let name = ProgramName::from(args.program);
-            let profile = core.enable_program(profile.id, name, ProgramConsent::granted())?;
-            println!("enabled {} for {}", name.key(), profile.name);
-            println!("{TRUST_SENTENCE}");
-            println!("it is installed on the next launch or prefix fix");
-            Ok(())
-        }
         ProgramAction::Disable(args) => {
             let profile = resolve_profile(core, &args.target.profile)?;
             let name = ProgramName::from(args.program);
@@ -2187,8 +2207,8 @@ async fn program(core: &Core, action: ProgramAction) -> Result<(), CliError> {
             }
             Ok(())
         }
-        // Driven as a command by the dispatch, since it streams events like a launch does.
-        ProgramAction::Open(_) => Ok(()),
+        // Driven as commands by the dispatch, since they stream events like a launch does.
+        ProgramAction::Enable(_) | ProgramAction::Open(_) => Ok(()),
     }
 }
 

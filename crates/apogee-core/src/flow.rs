@@ -162,6 +162,7 @@ fn command_profile(command: &Command) -> Option<Uuid> {
         | Command::Install { profile, .. }
         | Command::Repair { profile, .. }
         | Command::Prefix { profile, .. }
+        | Command::InstallProgram { profile, .. }
         | Command::OpenProgram { profile, .. } => Some(*profile),
         Command::FirstRun(_)
         | Command::ImportXivLauncher(_)
@@ -241,6 +242,9 @@ async fn run_command(
             local_indexes,
         } => repair(&ctx, profile, local_indexes, &tx, &cancel).await,
         Command::Prefix { profile, action } => prefix(&ctx, profile, action, &tx, &cancel).await,
+        Command::InstallProgram { profile, program } => {
+            install_program(&ctx, profile, program, &tx, &cancel).await
+        }
         Command::OpenProgram { profile, program } => {
             open_program(&ctx, profile, program, &tx, &cancel).await
         }
@@ -2198,9 +2202,17 @@ async fn settle_game(
 /// `prefix` while the profile installs it, and in the application menu when the front end said how
 /// to open it. Best effort and off the caller's path, since a desktop that cannot be told costs an
 /// entry and nothing else.
-fn app_entries(ctx: &FlowContext, profile: &Profile, prefix: &apogee_runtime::Prefix) {
+///
+/// Returns the writes, for a caller that must not end before they land; a launch, which outlives
+/// them by far, drops them.
+fn app_entries(
+    ctx: &FlowContext,
+    profile: &Profile,
+    prefix: &apogee_runtime::Prefix,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut writes = Vec::new();
     let Some(home) = ctx.desktop_dir.clone() else {
-        return;
+        return writes;
     };
     for (program, app) in crate::program::DesktopApp::all() {
         if !program.is_on(&profile.launch) {
@@ -2215,14 +2227,15 @@ fn app_entries(ctx: &FlowContext, profile: &Profile, prefix: &apogee_runtime::Pr
             .as_ref()
             .map(|command| opener_line(command, program, profile.id));
         let home = home.clone();
-        tokio::task::spawn_blocking(move || {
+        writes.push(tokio::task::spawn_blocking(move || {
             if let Err(error) =
                 crate::launch::desktop::ensure_app(&home, &app, &exe, open.as_deref())
             {
                 tracing::warn!(%error, program = app.name, "the desktop entry was not installed");
             }
-        });
+        }));
     }
+    writes
 }
 
 /// The opener command line for `program` on `profile`, its placeholders filled in.
@@ -2238,6 +2251,57 @@ pub(crate) fn opener_line(
                 .replace("{profile}", &profile.to_string())
         })
         .collect()
+}
+
+/// Install `program`, which the profile has on, into the profile's prefix now: the prefix is created
+/// if there is none, brought up to the catalog's setup, and the program's own steps applied, with
+/// no game around it. An application then gets its desktop entry, written before this returns so a
+/// front end that exits straight afterwards does not cut it short.
+async fn install_program(
+    ctx: &FlowContext,
+    profile_id: Uuid,
+    program: crate::ProgramName,
+    tx: &UnboundedSender<Event>,
+    cancel: &CancellationToken,
+) -> Result<(), CoreError> {
+    let profile = ctx.store.load_profile(profile_id)?;
+    if !program.is_on(&profile.launch) {
+        return Err(CoreError::ProgramOff {
+            profile: profile.id,
+            program: program.key().to_owned(),
+        });
+    }
+    // Dalamud is no curated program: it is fetched and injected by the launch that wants it.
+    if program == crate::ProgramName::Dalamud {
+        return Ok(());
+    }
+    let prefix_dir = ctx.prefixes_dir.join(prefix_name(&profile));
+    emit(tx, FlowState::PreparingPrefix);
+    let prepared = ctx
+        .launch
+        .prepare(&PrefixRequest::try_from(&profile)?, &prefix_dir, cancel, tx)
+        .await?;
+    let installed = prepared.prefix.clone();
+    let missing = ctx
+        .addons
+        .apply_setup(prepared.prefix, &[program.key().to_owned()], cancel, tx)
+        .await;
+    // A cancelled install is the run's outcome, not an error of its own.
+    if cancel.is_cancelled() {
+        return Ok(());
+    }
+    if missing.as_ref().is_none_or(|left| !left.is_empty()) {
+        return Err(CoreError::ProgramNotInstalled {
+            program: program.key().to_owned(),
+            missing,
+        });
+    }
+    if let Some(prefix) = &installed {
+        for written in app_entries(ctx, &profile, prefix) {
+            let _ = written.await;
+        }
+    }
+    Ok(())
 }
 
 /// Open the installed `program` into the profile's game, which has to be running already.
