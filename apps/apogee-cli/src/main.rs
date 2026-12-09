@@ -2635,15 +2635,45 @@ async fn install_now(
 }
 
 /// Put `text` up as a desktop notification under `icon`, for a command run with no terminal.
+///
+/// Sent to the session's notification service over D-Bus with `busctl`, which every systemd desktop
+/// has, rather than with `notify-send`, which many do not install; `notify-send` is the fallback
+/// where `busctl` is missing or the call fails.
 fn notify(icon: &str, text: &str) {
-    let _ = std::process::Command::new("notify-send")
+    let sent = std::process::Command::new("busctl")
         .args([
-            "--app-name=Apogee",
-            &format!("--icon={icon}"),
+            "--user",
+            // The expiry below is `-1`, which would otherwise read as an option.
+            "--",
+            "call",
+            "org.freedesktop.Notifications",
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "Notify",
+            "susssasa{sv}i",
+            "Apogee",
+            "0",
+            icon,
             "Apogee",
             text,
+            "0",
+            "0",
+            "-1",
         ])
-        .status();
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success());
+    if !sent {
+        let _ = std::process::Command::new("notify-send")
+            .args([
+                "--app-name=Apogee",
+                &format!("--icon={icon}"),
+                "Apogee",
+                text,
+            ])
+            .status();
+    }
 }
 
 /// What a failed `program open` of `what` says to someone who clicked its menu entry.
@@ -2655,6 +2685,12 @@ fn open_failure_text(error: &apogee_core::CoreError, what: &str) -> String {
             "The game was started before {what} was installed. Restart the game, then open {what}."
         ),
         CoreError::ProgramOff { .. } => format!("{what} is not installed for this profile."),
+        // Most often an update the catalog published that is not installed yet, which needs the game
+        // closed; the event stream before this says which.
+        CoreError::ProgramNotOpened { .. } => format!(
+            "{what} did not start. If it was just updated, close the game and start it again to \
+             finish installing it."
+        ),
         other => format!("{what} did not open: {other}"),
     }
 }
