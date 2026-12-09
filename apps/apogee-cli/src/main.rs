@@ -2597,24 +2597,49 @@ fn build_core() -> Result<Core, CliError> {
 }
 
 /// Install `name`, which `profile` has just switched on, into its prefix now, so the program is
-/// ready, and an application is in the menu, before any game runs. It stays on if this fails; a
-/// launch or a prefix fix tries again.
+/// ready, and an application is in the menu, before any game runs. It stays on if this fails or is
+/// stopped; a launch or a prefix fix tries again.
+///
+/// While the profile's game is running the install is refused, since it would run wine on the
+/// game's prefix from outside the game. That leaves the switch where the user put it, so it is no
+/// failure of the command: the program installs with the next launch.
 async fn install_now(
     core: &Core,
     profile: &Profile,
     name: ProgramName,
     event_format: EventFormat,
 ) -> ExitCode {
-    let status = drive(
-        core,
-        Command::InstallProgram {
-            profile: profile.id,
-            program: name,
-        },
-        event_format,
-    )
-    .await;
-    if status == ExitCode::SUCCESS {
+    let mut game_running = false;
+    let mut outcome = None;
+    let command = Command::InstallProgram {
+        profile: profile.id,
+        program: name,
+    };
+    let status = match drive_observing(core, command, event_format, |event| {
+        match event {
+            Event::Error(apogee_core::CoreError::GameRunning { .. }) => game_running = true,
+            Event::Outcome(next) => outcome = Some(*next),
+            _ => {}
+        }
+        Ok(())
+    })
+    .await
+    {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    };
+    if game_running {
+        println!(
+            "{} stays enabled and installs at the next launch; nothing is installed while the \
+             game is running",
+            name.key()
+        );
+        return ExitCode::SUCCESS;
+    }
+    if status == ExitCode::SUCCESS && outcome == Some(RunOutcome::Succeeded) {
         println!("installed {}", name.key());
         if let Some(app) = name.desktop_name()
             && name.start(&profile.launch) == Some(ProgramStart::WhenOpened)

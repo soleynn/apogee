@@ -2286,6 +2286,8 @@ async fn install_program(
         return Ok(());
     }
     let prefix_dir = ctx.prefixes_dir.join(prefix_name(&profile));
+    // The program stays on and the next launch installs it.
+    refuse_while_game_runs(&prefix_dir, &profile.game_path)?;
     emit(tx, FlowState::PreparingPrefix);
     let prepared = ctx
         .launch
@@ -2457,6 +2459,31 @@ fn running_game_pid(
     })
 }
 
+/// Refuse with [`CoreError::GameRunning`] while the profile's game is running, before anything runs
+/// wine in `prefix` or changes its files.
+///
+/// The running game's wine server owns the prefix. Wine started from out here would bring up a second
+/// one beside it, outside the game's container, and the two would each keep their own view of the
+/// registry and the files they hold. The game is looked for the same two ways
+/// [`running_game_pid`] does: in the session a launch recorded in the prefix, and by its install.
+fn refuse_while_game_runs(
+    prefix: &std::path::Path,
+    game_path: &std::path::Path,
+) -> Result<(), CoreError> {
+    let process = apogee_runtime::running_game(game_path)?;
+    #[cfg(target_os = "linux")]
+    let running = process.is_some() || crate::launch::leftover::session_game(prefix).is_some();
+    #[cfg(not(target_os = "linux"))]
+    let running = {
+        let _ = prefix;
+        process.is_some()
+    };
+    if running {
+        return Err(CoreError::GameRunning { process });
+    }
+    Ok(())
+}
+
 /// Write `session` to the account's session cache, unless a companion is configured on `profile`.
 ///
 /// A companion runs with the launcher's own access, and the cached session is a ticket that launches
@@ -2596,6 +2623,10 @@ async fn prefix(
     // The curated programs the profile turns on are part of the setup a prefix is checked against
     // and repaired to, so the action that resolves what a check reports installs them too.
     let programs = crate::addons::LaunchPrograms::enabled(&profile.launch);
+    // Only a check leaves the prefix as it is; every other action runs wine in it.
+    if !matches!(action, PrefixAction::Check) {
+        refuse_while_game_runs(&prefix_dir, &profile.game_path)?;
+    }
 
     match action {
         PrefixAction::Create => {

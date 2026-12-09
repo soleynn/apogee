@@ -182,6 +182,126 @@ fn profile_edit_turns_a_companion_on() -> std::io::Result<()> {
     Ok(())
 }
 
+/// A stand-in for the game a launch recorded in a prefix: a process named as the game, in its own
+/// process group, written to the prefix's session record. Ended with its group when dropped.
+#[cfg(target_os = "linux")]
+struct RecordedGame {
+    root: std::process::Child,
+    _script: TempDir,
+}
+
+#[cfg(target_os = "linux")]
+impl RecordedGame {
+    fn start(prefix: &Path) -> std::io::Result<Self> {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::process::CommandExt;
+        let script = TempDir::new()?;
+        let game = script.path().join("ffxiv_dx11.exe");
+        std::fs::write(&game, "#!/bin/sh\nsleep 30\ntrue\n")?;
+        std::fs::set_permissions(&game, std::fs::Permissions::from_mode(0o755))?;
+        let root = Command::new(&game).process_group(0).spawn()?;
+        let recorded = Self {
+            root,
+            _script: script,
+        };
+        let pid = recorded.root.id();
+        // The start time is the 20th field after the command name, which closes with the last `)`.
+        let unreadable = || std::io::Error::other("the game's start time could not be read");
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))?;
+        let started = stat
+            .get(stat.rfind(')').ok_or_else(unreadable)? + 1..)
+            .and_then(|rest| rest.split_whitespace().nth(19))
+            .ok_or_else(unreadable)?
+            .to_owned();
+        std::fs::create_dir_all(prefix)?;
+        std::fs::write(prefix.join("apogee-session"), format!("{pid} {started}\n"))?;
+        // Until the script has replaced the forked launcher, the process does not carry its name.
+        for _ in 0..100 {
+            if std::fs::read_to_string(format!("/proc/{pid}/comm"))?.trim_end() == "ffxiv_dx11.exe"
+            {
+                return Ok(recorded);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(std::io::Error::other("the recorded game never came up"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for RecordedGame {
+    fn drop(&mut self) {
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", self.root.id())])
+            .status();
+        let _ = self.root.wait();
+    }
+}
+
+/// Switching a program on while its game runs installs nothing into the game's prefix, and says the
+/// program stays on and installs with the next launch. The switch did what was asked, so neither
+/// command fails over it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_program_switched_on_while_the_game_runs_installs_at_the_next_launch() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let out = run(
+        home.path(),
+        &[
+            "profile",
+            "add",
+            "--runner",
+            "managed:wine-xiv@test",
+            "--name",
+            "main",
+            "--user",
+            "me@example.invalid",
+            "--game-path",
+            "/games/ffxiv",
+        ],
+    )?;
+    // "created profile <id> "main"", and the prefix is named for the profile's id.
+    let id = stdout(&out)
+        .split_whitespace()
+        .nth(2)
+        .expect("the new profile's id")
+        .to_owned();
+    let _game = RecordedGame::start(&home.path().join("data/apogee/prefixes").join(id))?;
+
+    let out = run(
+        home.path(),
+        &["program", "enable", "act", "--profile", "main"],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("act stays enabled and installs at the next launch"),
+        "{out:?}"
+    );
+    assert!(!stdout(&out).contains("installed act"), "{out:?}");
+
+    let out = run(
+        home.path(),
+        &[
+            "profile",
+            "edit",
+            "--profile",
+            "main",
+            "--xivalexander",
+            "true",
+        ],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("xivalexander stays enabled and installs at the next launch"),
+        "{out:?}"
+    );
+    let out = run(home.path(), &["program", "list", "--profile", "main"])?;
+    assert_eq!(
+        stdout(&out),
+        "dalamud\tdisabled\nxivalexander\tenabled\nact\tenabled\n"
+    );
+    Ok(())
+}
+
 /// A program name the launcher does not know is refused before anything is written.
 #[test]
 fn an_unknown_program_is_refused() -> std::io::Result<()> {
