@@ -12,15 +12,11 @@ use std::path::{Path, PathBuf};
 
 use apogee_runtime::RunnerKind;
 
+use crate::program::DesktopApp;
+
 /// The basename the game's icon and desktop entry are installed under.
 fn identity() -> &'static str {
     "apogee-ffxiv"
-}
-
-/// The basename ACT's icon and desktop entry are installed under, and the desktop file the window
-/// rule names for ACT's windows.
-pub(crate) fn act_identity() -> &'static str {
-    "apogee-act"
 }
 
 /// The class the game's windows carry under `runner`: Proton's, from the game id the runtime launches
@@ -52,18 +48,20 @@ pub(crate) fn ensure(data_home: &Path, game_exe: &Path, class: &str) -> std::io:
     )
 }
 
-/// Install ACT's icon (once, from `act_exe`) and its desktop entry.
+/// Install `app`'s icon (once, from `exe`, its executable in the prefix) and its desktop entry.
 ///
-/// The window rule gives ACT's windows this entry, so ACT has a taskbar entry of its own; the entry
-/// names no class, since the rule assigns it. With an `open` command line it is also ACT's entry in
-/// the application menu, which runs that command to open ACT into the running game's session.
-/// Without one it stays hidden: ACT cannot be started on its own, outside the game's session.
+/// The window rule gives the application's windows this entry, so it has a taskbar entry of its
+/// own; the entry names no class, since the rule assigns it. With an `open` command line it is also
+/// the application's entry in the menu, which runs that command to open it into the running game's
+/// session. Without one it stays hidden: the application cannot be started on its own, outside the
+/// game's session.
 ///
 /// # Errors
 /// As [`ensure`].
-pub(crate) fn ensure_act(
+pub(crate) fn ensure_app(
     data_home: &Path,
-    act_exe: &Path,
+    app: &DesktopApp,
+    exe: &Path,
     open: Option<&[String]>,
 ) -> std::io::Result<()> {
     let tail = match open.and_then(exec_line) {
@@ -72,23 +70,22 @@ pub(crate) fn ensure_act(
     };
     install(
         data_home,
-        act_identity(),
-        act_exe,
+        app.identity,
+        exe,
         &format!(
-            "[Desktop Entry]\nType=Application\nName=Advanced Combat Tracker\n\
-             Comment=Opens ACT beside the running game\nIcon={}\n{tail}",
-            act_identity()
+            "[Desktop Entry]\nType=Application\nName={}\nComment={}\nIcon={}\n{tail}",
+            app.name, app.comment, app.identity
         ),
     )
 }
 
-/// Take ACT's desktop entry and icon away again, once a profile no longer installs it. What is not
-/// there is not an error.
+/// Take `app`'s desktop entry and icon away again, once no profile installs it. What is not there
+/// is not an error.
 ///
 /// # Errors
 /// Whatever removing a file that is there raised.
-pub(crate) fn remove_act(data_home: &Path) -> std::io::Result<()> {
-    let name = act_identity();
+pub(crate) fn remove_app(data_home: &Path, app: &DesktopApp) -> std::io::Result<()> {
+    let name = app.identity;
     let icon_dir = data_home.join("icons/hicolor");
     let mut paths = vec![
         data_home
@@ -435,14 +432,15 @@ mod tests {
         assert!(png.starts_with(b"\x89PNG"));
     }
 
-    /// ACT's entry carries ACT's own icon under its own name, and names no class: the window rule
-    /// assigns it.
+    /// An application's entry carries its own icon under its own name, and names no class: the
+    /// window rule assigns it.
     #[test]
-    fn acts_entry_has_its_own_icon_and_no_class() {
+    fn an_applications_entry_has_its_own_icon_and_no_class() {
         let home = tempfile::tempdir().unwrap();
         let exe = home.path().join("act.exe");
         std::fs::write(&exe, image(&[png(48), png(256)])).unwrap();
-        ensure_act(home.path(), &exe, None).unwrap();
+        let act = crate::ProgramName::Act.desktop_app().unwrap();
+        ensure_app(home.path(), &act, &exe, None).unwrap();
         assert_eq!(
             std::fs::read(
                 home.path()
@@ -454,19 +452,20 @@ mod tests {
         let entry = home.path().join("applications/apogee-act.desktop");
         let text = std::fs::read_to_string(&entry).unwrap();
         assert!(text.contains("Icon=apogee-act\n") && !text.contains("StartupWMClass"));
+        assert!(text.contains("Name=Advanced Combat Tracker\n"), "{text}");
         // Without a way to open it, it stays out of the menu.
         assert!(text.contains("NoDisplay=true\n"));
 
         // With one, it is a menu entry that runs it, and it leaves with the icon on removal.
         let open = ["/opt/apogee", "program", "open", "act"].map(str::to_owned);
-        ensure_act(home.path(), &exe, Some(&open)).unwrap();
+        ensure_app(home.path(), &act, &exe, Some(&open)).unwrap();
         let text = std::fs::read_to_string(&entry).unwrap();
         assert!(
             text.contains("Exec=/opt/apogee program open act\n"),
             "{text}"
         );
         assert!(!text.contains("NoDisplay"));
-        remove_act(home.path()).unwrap();
+        remove_app(home.path(), &act).unwrap();
         assert!(!entry.exists());
         assert!(
             !home
@@ -474,7 +473,7 @@ mod tests {
                 .join("icons/hicolor/256x256/apps/apogee-act.png")
                 .exists()
         );
-        remove_act(home.path()).unwrap();
+        remove_app(home.path(), &act).unwrap();
     }
 
     #[test]

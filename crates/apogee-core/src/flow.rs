@@ -1974,18 +1974,21 @@ async fn launch_game(
     }
     let on_kde = std::env::var("XDG_CURRENT_DESKTOP")
         .is_ok_and(|desktop| desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")));
-    if let Some(home) = ctx
-        .desktop_config_dir
-        .clone()
-        .filter(|_| on_kde && profile.launch.act)
-    {
-        // ACT's overlays are the only windows that must sit above the game.
+    if let Some(home) = ctx.desktop_config_dir.clone().filter(|_| on_kde) {
+        // The applications' overlays are the only windows that must sit above the game, and each
+        // application gets a taskbar entry of its own. With none on, any rules an earlier launch
+        // left are taken away.
         let class = crate::launch::desktop::window_class(prepared.runner);
+        let apps = crate::program::DesktopApp::on(&profile.launch);
+        let game_titles: Vec<&'static str> = crate::ProgramName::ALL
+            .into_iter()
+            .filter_map(crate::ProgramName::game_window_title)
+            .collect();
         tokio::task::spawn_blocking(move || {
-            match crate::launch::kwin::ensure_overlay_rule(&home, class) {
+            match crate::launch::kwin::sync(&home, class, &apps, &game_titles) {
                 Ok(true) => crate::launch::kwin::reload(),
                 Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "the overlay window rule was not installed"),
+                Err(error) => tracing::warn!(%error, "the window rules were not updated"),
             }
         });
     }
@@ -2033,11 +2036,11 @@ async fn launch_game(
         .addons
         .prepare_launch(prepared.prefix, request, &mut plan, cancel, tx)
         .await;
-    // ACT's own entry, from the copy its program row has just placed. After the programs are
-    // installed rather than with the game's entry, which comes earlier: on a fresh prefix ACT is not
-    // there yet at that point.
+    // Each application's own entry, from the copy its program row has just placed. After the
+    // programs are installed rather than with the game's entry, which comes earlier: on a fresh
+    // prefix the application is not there yet at that point.
     if let Some(prefix) = plan.prefix() {
-        act_entry(ctx, profile, prefix);
+        app_entries(ctx, profile, prefix);
     }
     // A program installed to be opened later joins the game's session then, so the session has to be
     // one a later program can join.
@@ -2191,32 +2194,35 @@ async fn settle_game(
     }
 }
 
-/// Keep ACT's desktop entry in step with `profile`: installed from the copy in `prefix` while the
-/// profile installs ACT, and in the application menu when the front end said how to open it.
-/// Best effort and off the caller's path, since a desktop that cannot be told costs an entry and
-/// nothing else.
-fn act_entry(ctx: &FlowContext, profile: &Profile, prefix: &apogee_runtime::Prefix) {
+/// Keep each application's desktop entry in step with `profile`: installed from the copy in
+/// `prefix` while the profile installs it, and in the application menu when the front end said how
+/// to open it. Best effort and off the caller's path, since a desktop that cannot be told costs an
+/// entry and nothing else.
+fn app_entries(ctx: &FlowContext, profile: &Profile, prefix: &apogee_runtime::Prefix) {
     let Some(home) = ctx.desktop_dir.clone() else {
         return;
     };
-    if !profile.launch.act {
-        return;
-    }
-    let act = prefix
-        .drive_c()
-        .join("Apogee/ACT/Advanced Combat Tracker.exe");
-    if !act.is_file() {
-        return;
-    }
-    let open = ctx
-        .program_opener
-        .as_ref()
-        .map(|command| opener_line(command, crate::ProgramName::Act, profile.id));
-    tokio::task::spawn_blocking(move || {
-        if let Err(error) = crate::launch::desktop::ensure_act(&home, &act, open.as_deref()) {
-            tracing::warn!(%error, "ACT's desktop entry was not installed");
+    for (program, app) in crate::program::DesktopApp::all() {
+        if !program.is_on(&profile.launch) {
+            continue;
         }
-    });
+        let exe = prefix.drive_c().join(app.exe);
+        if !exe.is_file() {
+            continue;
+        }
+        let open = ctx
+            .program_opener
+            .as_ref()
+            .map(|command| opener_line(command, program, profile.id));
+        let home = home.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(error) =
+                crate::launch::desktop::ensure_app(&home, &app, &exe, open.as_deref())
+            {
+                tracing::warn!(%error, program = app.name, "the desktop entry was not installed");
+            }
+        });
+    }
 }
 
 /// The opener command line for `program` on `profile`, its placeholders filled in.
@@ -2273,7 +2279,7 @@ async fn open_program(
         std::fs::read_to_string(crate::patch::repo_ver_path(&profile.game_path, Repo::Game))
             .map(|text| text.trim().to_owned())
             .unwrap_or_default();
-    act_entry(ctx, &profile, &prefix);
+    app_entries(ctx, &profile, &prefix);
     emit(tx, FlowState::SupervisingAddons);
     match ctx
         .addons
@@ -2505,7 +2511,7 @@ async fn prefix(
                     .apply_setup(examined.prefix, &programs, cancel, tx)
                     .await;
                 if let Some(prefix) = &installed {
-                    act_entry(ctx, &profile, prefix);
+                    app_entries(ctx, &profile, prefix);
                 }
                 // What is left after the fix, which is what a user has to decide about. An empty
                 // report is the fix having resolved everything.
@@ -2540,7 +2546,7 @@ async fn prefix(
             let installed = fresh.clone();
             ctx.addons.apply_setup(fresh, &programs, cancel, tx).await;
             if let Some(prefix) = &installed {
-                act_entry(ctx, &profile, prefix);
+                app_entries(ctx, &profile, prefix);
             }
         }
     }
@@ -2566,7 +2572,7 @@ async fn create_prefix(
         .apply_setup(prepared.prefix, &programs, cancel, tx)
         .await;
     if let Some(prefix) = &installed {
-        act_entry(ctx, profile, prefix);
+        app_entries(ctx, profile, prefix);
     }
     Ok(())
 }
