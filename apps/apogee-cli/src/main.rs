@@ -1106,6 +1106,32 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             account(&core, action)?;
             Ok(ExitCode::SUCCESS)
         }
+        Commands::Profile {
+            action: ProfileAction::Edit(args),
+        } => {
+            let mut profile = resolve_profile(&core, &args.profile)?;
+            let before = profile.launch.clone();
+            let runner = match &args.runner {
+                Some(spec) => Some(resolve_runner(&core, spec).await?),
+                None => None,
+            };
+            apply_profile_edit(&mut profile, &args, runner)?;
+            // The user typed every flag on this line, including any that turns a companion on.
+            core.save_profile_with_consent(&profile, ProgramConsent::granted())?;
+            println!("updated profile {} \"{}\"", profile.id, profile.name);
+            // A program this switched on is installed now, as `program enable` does.
+            let mut status = ExitCode::SUCCESS;
+            for name in ProgramName::ALL {
+                if name != ProgramName::Dalamud
+                    && name.is_on(&profile.launch)
+                    && !name.is_on(&before)
+                    && install_now(&core, &profile, name, event_format).await != ExitCode::SUCCESS
+                {
+                    status = ExitCode::FAILURE;
+                }
+            }
+            Ok(status)
+        }
         Commands::Profile { action } => {
             profile(&core, action).await?;
             Ok(ExitCode::SUCCESS)
@@ -1351,32 +1377,7 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
                 println!("it is installed on the next launch");
                 return Ok(ExitCode::SUCCESS);
             }
-            // Installed now, so the program is ready, and an application is in the menu, before any
-            // game runs. It stays on if this fails; a launch or a prefix fix tries again.
-            let status = drive(
-                &core,
-                Command::InstallProgram {
-                    profile: profile.id,
-                    program: name,
-                },
-                event_format,
-            )
-            .await;
-            if status == ExitCode::SUCCESS {
-                println!("installed {}", name.key());
-                if let Some(app) = name.desktop_name()
-                    && name.start(&profile.launch) == Some(ProgramStart::WhenOpened)
-                {
-                    println!(
-                        "open it from the application menu as {app}; `program start {} with-game` \
-                         starts it with every launch instead",
-                        name.key()
-                    );
-                }
-            } else {
-                eprintln!("it stays enabled, and the next launch or prefix fix installs it");
-            }
-            Ok(status)
+            Ok(install_now(&core, &profile, name, event_format).await)
         }
         Commands::Program {
             action: ProgramAction::Open(args),
@@ -2595,6 +2596,44 @@ fn build_core() -> Result<Core, CliError> {
     Ok(Core::with_passphrase(config, passphrase)?)
 }
 
+/// Install `name`, which `profile` has just switched on, into its prefix now, so the program is
+/// ready, and an application is in the menu, before any game runs. It stays on if this fails; a
+/// launch or a prefix fix tries again.
+async fn install_now(
+    core: &Core,
+    profile: &Profile,
+    name: ProgramName,
+    event_format: EventFormat,
+) -> ExitCode {
+    let status = drive(
+        core,
+        Command::InstallProgram {
+            profile: profile.id,
+            program: name,
+        },
+        event_format,
+    )
+    .await;
+    if status == ExitCode::SUCCESS {
+        println!("installed {}", name.key());
+        if let Some(app) = name.desktop_name()
+            && name.start(&profile.launch) == Some(ProgramStart::WhenOpened)
+        {
+            println!(
+                "open it from the application menu as {app}; `program start {} with-game` starts \
+                 it with every launch instead",
+                name.key()
+            );
+        }
+    } else {
+        eprintln!(
+            "{} stays enabled, and the next launch or prefix fix installs it",
+            name.key()
+        );
+    }
+    status
+}
+
 /// Put `text` up as a desktop notification under `icon`, for a command run with no terminal.
 fn notify(icon: &str, text: &str) {
     let _ = std::process::Command::new("notify-send")
@@ -2805,18 +2844,8 @@ async fn profile(core: &Core, action: ProfileAction) -> Result<(), CliError> {
             }
             Ok(())
         }
-        ProfileAction::Edit(args) => {
-            let mut profile = resolve_profile(core, &args.profile)?;
-            let runner = match &args.runner {
-                Some(spec) => Some(resolve_runner(core, spec).await?),
-                None => None,
-            };
-            apply_profile_edit(&mut profile, &args, runner)?;
-            // The user typed every flag on this line, including any that turns a companion on.
-            core.save_profile_with_consent(&profile, ProgramConsent::granted())?;
-            println!("updated profile {} \"{}\"", profile.id, profile.name);
-            Ok(())
-        }
+        // Driven by the dispatch, since it may stream an install.
+        ProfileAction::Edit(_) => Ok(()),
         ProfileAction::Env(args) => profile_env(core, args),
     }
 }

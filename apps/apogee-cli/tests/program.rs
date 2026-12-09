@@ -82,7 +82,7 @@ fn enabling_one_persists_says_what_it_grants_and_leaves_the_others() -> std::io:
     assert!(!out.status.success(), "{out:?}");
     assert!(stdout(&out).contains(TRUST), "{}", stdout(&out));
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("it stays enabled"),
+        String::from_utf8_lossy(&out.stderr).contains("act stays enabled"),
         "{out:?}"
     );
     let out = run(home.path(), &["program", "list", "--profile", "main"])?;
@@ -138,7 +138,9 @@ fn status_states_the_trust_sentence_for_every_program() -> std::io::Result<()> {
     Ok(())
 }
 
-/// `profile edit` is the other way to flip a switch, and it is the user's own typed command too.
+/// `profile edit` is the other way to flip a switch, and it is the user's own typed command too. It
+/// installs what it switches on, as `program enable` does; here that fails with no runner, and the
+/// switch stays on. Running the same edit again switches nothing on, so it installs nothing.
 #[test]
 fn profile_edit_turns_a_companion_on() -> std::io::Result<()> {
     let home = with_profile()?;
@@ -153,13 +155,30 @@ fn profile_edit_turns_a_companion_on() -> std::io::Result<()> {
             "true",
         ],
     )?;
-    assert!(out.status.success(), "{out:?}");
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("xivalexander stays enabled"),
+        "{out:?}"
+    );
     let out = run(home.path(), &["program", "list", "--profile", "main"])?;
     assert!(
         stdout(&out).contains("xivalexander\tenabled"),
         "{}",
         stdout(&out)
     );
+    let out = run(
+        home.path(),
+        &[
+            "profile",
+            "edit",
+            "--profile",
+            "main",
+            "--xivalexander",
+            "true",
+        ],
+    )?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(!stdout(&out).contains("PreparingPrefix"), "{out:?}");
     Ok(())
 }
 

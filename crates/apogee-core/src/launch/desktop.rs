@@ -64,8 +64,9 @@ pub(crate) fn ensure_app(
     exe: &Path,
     open: Option<&[String]>,
 ) -> std::io::Result<()> {
+    // One main category: two would list it twice in some menus.
     let tail = match open.and_then(exec_line) {
-        Some(exec) => format!("Exec={exec}\nCategories=Game;Utility;\n"),
+        Some(exec) => format!("Exec={exec}\nCategories=Game;\n"),
         None => "Exec=apogee\nNoDisplay=true\n".to_owned(),
     };
     install(
