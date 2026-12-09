@@ -208,21 +208,21 @@ pub struct LaunchSettings {
     /// profile. Whether it then starts with the game or only when the user opens it is
     /// [`LaunchSettings::act_start`].
     pub act: bool,
-    /// When an installed ACT starts. Absent is with the game, which is what a profile that had ACT on
-    /// before the choice existed did.
+    /// When an installed ACT starts. Absent is the default: only when the user opens it.
     #[serde(default)]
     pub act_start: ProgramStart,
 }
 
-/// When a program installed beside the game starts.
+/// When a program installed beside the game starts. A new profile opens it only when asked, from
+/// its menu entry; starting it with every launch is the user's choice to make.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ProgramStart {
     /// Every launch starts it once the game is up.
-    #[default]
     WithGame,
     /// It starts only when the user opens it, into the session of a game that is already running.
+    #[default]
     WhenOpened,
 }
 

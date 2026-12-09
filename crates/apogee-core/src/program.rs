@@ -349,17 +349,28 @@ mod tests {
         let mut launch = LaunchSettings::default();
         assert_eq!(
             ProgramName::Act.start(&launch),
-            Some(ProgramStart::WithGame)
+            Some(ProgramStart::WhenOpened)
         );
-        assert!(!ProgramName::Act.starts_with_game(&launch));
         launch.act = true;
-        assert!(ProgramName::Act.starts_with_game(&launch));
-        assert!(ProgramName::Act.set_start(&mut launch, ProgramStart::WhenOpened));
         assert!(!ProgramName::Act.starts_with_game(&launch));
+        assert!(ProgramName::Act.set_start(&mut launch, ProgramStart::WithGame));
+        assert!(ProgramName::Act.starts_with_game(&launch));
         for fixed in [ProgramName::Dalamud, ProgramName::Xivalexander] {
             assert_eq!(fixed.start(&launch), None);
             assert!(!fixed.set_start(&mut launch, ProgramStart::WhenOpened));
         }
+    }
+
+    /// ACT opens only when asked, in a new profile and in a stored one that records no start.
+    #[test]
+    fn act_opens_when_asked_by_default() {
+        let new = LaunchSettings::default();
+        assert_eq!(new.act_start, ProgramStart::WhenOpened);
+
+        let mut stored = serde_json::to_value(&new).unwrap();
+        stored.as_object_mut().unwrap().remove("act_start").unwrap();
+        let old: LaunchSettings = serde_json::from_value(stored).unwrap();
+        assert_eq!(old.act_start, ProgramStart::WhenOpened);
     }
 
     fn profile() -> Profile {

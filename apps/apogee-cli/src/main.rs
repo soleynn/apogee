@@ -1364,6 +1364,15 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
             .await;
             if status == ExitCode::SUCCESS {
                 println!("installed {}", name.key());
+                if let Some(app) = name.desktop_name()
+                    && name.start(&profile.launch) == Some(ProgramStart::WhenOpened)
+                {
+                    println!(
+                        "open it from the application menu as {app}; `program start {} with-game` \
+                         starts it with every launch instead",
+                        name.key()
+                    );
+                }
             } else {
                 eprintln!("it stays enabled, and the next launch or prefix fix installs it");
             }
