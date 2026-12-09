@@ -1,7 +1,8 @@
 //! Applying one curated prefix-setup step.
 //!
 //! Every op kind is idempotent on its own: a registry write overwrites rather than adds, a removal
-//! treats "it was not there" as success, and a file placement overwrites. That is deliberate rather
+//! treats "it was not there" as success, a file placement overwrites, and a winetricks verb the
+//! prefix already has is not run again (umu's winetricks refuses one, and fails). That is deliberate rather
 //! than incidental, and it is what the verb list is curated around. The prefix's own record
 //! short-circuits a verb that has already run, but a record can be lost and a run can be interrupted
 //! halfway, so the ops have to converge when they are repeated instead of relying on never being
@@ -166,6 +167,11 @@ async fn run_op(
                     "winetricks runs through a Proton runner, and this prefix has none".into(),
                 ));
             }
+            // umu's winetricks fails on a verb the prefix already lists, so a step that runs again,
+            // because the row it belongs to changed in some other way, would never get past it.
+            if winetricks_listed(&prefix.path().join("winetricks.log"), name) {
+                return Ok(Vec::new());
+            }
             let program = apogee_runtime::ProgramInPrefix::new(
                 "winetricks",
                 vec!["-q".to_owned(), name.clone()],
@@ -178,7 +184,12 @@ async fn run_op(
                 .map_err(|source| failed(Box::new(source)))?;
             if !run.ok() {
                 return Err(failed(
-                    format!("winetricks {name} exited with {:?}", run.code).into(),
+                    format!(
+                        "winetricks {name} exited with {:?}: {}",
+                        run.code,
+                        last_lines(&run.stderr, 4)
+                    )
+                    .into(),
                 ));
             }
             Ok(Vec::new())
@@ -208,5 +219,45 @@ async fn run_op(
                 .map(|_entries| Vec::new())
             }
         }
+    }
+}
+
+/// Whether the prefix's winetricks log, at `log`, records `verb` as installed: one verb per line,
+/// which is what winetricks appends and what umu checks before running one. An unreadable log lists
+/// nothing, so the verb runs.
+fn winetricks_listed(log: &Path, verb: &str) -> bool {
+    std::fs::read_to_string(log).is_ok_and(|text| text.lines().any(|line| line.trim() == verb))
+}
+
+/// The last `count` non-empty lines of `text`, joined, for an error that has to say why.
+fn last_lines(text: &str, count: usize) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .collect();
+    lines[lines.len().saturating_sub(count)..].join(" / ")
+}
+
+#[cfg(test)]
+mod winetricks_tests {
+    use super::*;
+
+    /// A verb the log lists is installed; one it only names inside another line, or a log that is
+    /// not there, is not.
+    #[test]
+    fn a_verb_counts_as_installed_only_when_the_log_lists_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let log = dir.path().join("winetricks.log");
+        assert!(!winetricks_listed(&log, "dotnet48"));
+        std::fs::write(&log, "remove_mono internal\nwinxp\ndotnet40\ndotnet48\n").unwrap();
+        assert!(winetricks_listed(&log, "dotnet48"));
+        assert!(!winetricks_listed(&log, "dotnet4"));
+        assert!(!winetricks_listed(&log, "internal"));
+    }
+
+    #[test]
+    fn an_error_keeps_the_last_lines_of_what_winetricks_said() {
+        assert_eq!(last_lines("a\n\nb\nc\n", 2), "b / c");
+        assert_eq!(last_lines("only\n", 4), "only");
     }
 }

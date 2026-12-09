@@ -988,15 +988,34 @@ impl Core {
         self.write_profile(profile)
     }
 
+    /// Write `profile`, and take off the desktop any application it switched off that no profile has
+    /// on any more, whichever way the switch was flipped.
     fn write_profile(&self, profile: &Profile) -> Result<(), CoreError> {
+        let before = self.store.load_profile(profile.id).ok();
         self.store.save_profile(profile).map_err(|e| match e {
             StoreError::NotFound { .. } => CoreError::NoAccount(profile.account),
             other => other.into(),
-        })
+        })?;
+        let Some(before) = before else {
+            return Ok(());
+        };
+        let switched_off: Vec<_> = crate::program::DesktopApp::all()
+            .filter(|(program, _)| program.is_on(&before.launch) && !program.is_on(&profile.launch))
+            .collect();
+        if switched_off.is_empty() {
+            return Ok(());
+        }
+        let profiles = self.store.list_profiles()?;
+        for (program, app) in switched_off {
+            if !profiles.iter().any(|other| program.is_on(&other.launch)) {
+                self.remove_from_desktop(&app, &profiles);
+            }
+        }
+        Ok(())
     }
 
-    /// Switch `program` on for `profile`, with the user's consent. Nothing is installed or contacted:
-    /// the next launch or prefix repair is what installs it.
+    /// Switch `program` on for `profile`, with the user's consent. This only records the switch;
+    /// [`crate::Command::InstallProgram`] is what installs it, and a launch or prefix repair does too.
     ///
     /// # Errors
     /// [`CoreError::NoProfile`] if there is no such profile, or the store's own failure.
@@ -1030,12 +1049,6 @@ impl Core {
         let mut record = stored_profile(&self.store, profile)?;
         program.set(&mut record.launch, false);
         self.write_profile(&record)?;
-        if let Some(app) = program.desktop_app() {
-            let profiles = self.store.list_profiles()?;
-            if !profiles.iter().any(|other| program.is_on(&other.launch)) {
-                self.remove_from_desktop(&app, &profiles);
-            }
-        }
         Ok(record)
     }
 
@@ -2174,7 +2187,10 @@ mod tests {
         let rules = std::fs::read_to_string(conf.join("kwinrulesrc")).unwrap();
         assert!(rules.contains("[apogee-act]"));
 
-        core.disable_program(alt, crate::ProgramName::Act).unwrap();
+        // The other way to flip the switch, as `profile edit` and the shell's profile update do.
+        let mut last = core.profile(alt).unwrap();
+        last.launch.act = false;
+        core.save_profile(&last).unwrap();
         assert!(!entry.exists() && !icon.exists());
         let rules = std::fs::read_to_string(conf.join("kwinrulesrc")).unwrap();
         assert!(!rules.contains("apogee-"), "{rules}");

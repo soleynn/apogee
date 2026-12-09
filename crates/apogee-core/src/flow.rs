@@ -1977,26 +1977,7 @@ async fn launch_game(
             }
         });
     }
-    let on_kde = std::env::var("XDG_CURRENT_DESKTOP")
-        .is_ok_and(|desktop| desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")));
-    if let Some(home) = ctx.desktop_config_dir.clone().filter(|_| on_kde) {
-        // The applications' overlays are the only windows that must sit above the game, and each
-        // application gets a taskbar entry of its own. With none on, any rules an earlier launch
-        // left are taken away.
-        let class = crate::launch::desktop::window_class(prepared.runner);
-        let apps = crate::program::DesktopApp::on(&profile.launch);
-        let game_titles: Vec<&'static str> = crate::ProgramName::ALL
-            .into_iter()
-            .filter_map(crate::ProgramName::game_window_title)
-            .collect();
-        tokio::task::spawn_blocking(move || {
-            match crate::launch::kwin::sync(&home, class, &apps, &game_titles) {
-                Ok(true) => crate::launch::kwin::reload(),
-                Ok(false) => {}
-                Err(error) => tracing::warn!(%error, "the window rules were not updated"),
-            }
-        });
-    }
+    window_rules(ctx, profile, prepared.runner);
     let steam = is_steam(account);
     let driver_cache = match prepared.prefix.as_ref() {
         Some(prefix) => prepare_driver_cache(prefix.path().to_path_buf(), ctx.driver_version).await,
@@ -2239,6 +2220,34 @@ fn app_entries(
     writes
 }
 
+/// Bring KWin's window rules in line with the applications `profile` has on, on a KDE desktop: the
+/// applications' overlays are the only windows that must sit above the game, and each application
+/// gets a taskbar entry of its own. With none on, any rules an earlier run left are taken away.
+///
+/// Returns the write, for a caller that must not end before it lands; `None` off KDE.
+fn window_rules(
+    ctx: &FlowContext,
+    profile: &Profile,
+    runner: Option<apogee_runtime::RunnerKind>,
+) -> Option<tokio::task::JoinHandle<()>> {
+    let on_kde = std::env::var("XDG_CURRENT_DESKTOP")
+        .is_ok_and(|desktop| desktop.split(':').any(|d| d.eq_ignore_ascii_case("KDE")));
+    let home = ctx.desktop_config_dir.clone().filter(|_| on_kde)?;
+    let class = crate::launch::desktop::window_class(runner);
+    let apps = crate::program::DesktopApp::on(&profile.launch);
+    let game_titles: Vec<&'static str> = crate::ProgramName::ALL
+        .into_iter()
+        .filter_map(crate::ProgramName::game_window_title)
+        .collect();
+    Some(tokio::task::spawn_blocking(
+        move || match crate::launch::kwin::sync(&home, class, &apps, &game_titles) {
+            Ok(true) => crate::launch::kwin::reload(),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "the window rules were not updated"),
+        },
+    ))
+}
+
 /// The opener command line for `program` on `profile`, its placeholders filled in.
 pub(crate) fn opener_line(
     command: &[String],
@@ -2283,6 +2292,7 @@ async fn install_program(
         .prepare(&PrefixRequest::try_from(&profile)?, &prefix_dir, cancel, tx)
         .await?;
     let installed = prepared.prefix.clone();
+    let runner = prepared.runner;
     let missing = ctx
         .addons
         .apply_setup(prepared.prefix, &[program.key().to_owned()], cancel, tx)
@@ -2301,6 +2311,10 @@ async fn install_program(
         for written in app_entries(ctx, &profile, prefix) {
             let _ = written.await;
         }
+    }
+    // So an application switched on while its game runs gets its taskbar entry now, not next launch.
+    if let Some(written) = window_rules(ctx, &profile, runner) {
+        let _ = written.await;
     }
     Ok(())
 }

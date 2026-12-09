@@ -14,7 +14,7 @@ pasted into the component manifest, which is then signed.
 `--from DIR` reads the upstream zips from DIR instead of downloading them; they are verified against
 the same pins either way.
 
-What the row encodes, each taken from ACT 3.8.5.288 and FFXIV_ACT_Plugin 3.0.3.5 as shipped:
+What the row encodes, each taken from ACT 3.8.5.288 and FFXIV_ACT_Plugin 3.0.3.7 as shipped:
 - ACT runs with `-portable`, so its settings, logs and plugins stay under its own folder in the
   prefix rather than in the Windows profile.
 - The seeded settings register the plugin, so ACT's first-run wizard (shown only when no settings
@@ -52,9 +52,9 @@ ACT = {
     "must_hold": ["Advanced Combat Tracker.exe", "Advanced Combat Tracker.exe.config"],
 }
 PLUGIN = {
-    "url": "https://github.com/ravahn/FFXIV_ACT_Plugin/releases/download/3.0.3.5/FFXIV_ACT_Plugin_3.0.3.5.zip",
-    "sha256": "9e1487831e9b9d89a4452cb75cec4cbef578ab43b2246733eb1ecce03cb28011",
-    "version": "3.0.3.5",
+    "url": "https://github.com/ravahn/FFXIV_ACT_Plugin/releases/download/3.0.3.7/FFXIV_ACT_Plugin_3.0.3.7.zip",
+    "sha256": "552fc3e3cd23da680337f6dbc091709312d854c40dac115c9d319fcb400c688a",
+    "version": "3.0.3.7",
     "must_hold": ["FFXIV_ACT_Plugin.dll"],
 }
 
