@@ -2706,9 +2706,6 @@ fn open_failure_text(error: &apogee_core::CoreError, what: &str) -> String {
     use apogee_core::CoreError;
     match error {
         CoreError::GameNotRunning => format!("Start the game first: {what} opens beside it."),
-        CoreError::SessionNotJoinable => format!(
-            "The game was started before {what} was installed. Restart the game, then open {what}."
-        ),
         CoreError::ProgramOff { .. } => format!("{what} is not installed for this profile."),
         CoreError::ProgramAlreadyOpening { .. } => {
             format!("{what} is already on its way: it opens once the game starts.")

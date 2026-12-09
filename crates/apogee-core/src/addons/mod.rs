@@ -278,15 +278,15 @@ pub(crate) trait AddonBackend: Send + Sync {
     ///
     /// The same gates a launch applies, against `game_version`, and the same game-access helper,
     /// then the program alone, started so that it outlives this call: the launch that owns the game's
-    /// session ends it with the game. `shared_env` is what joins that session, as for
-    /// [`Self::start`]. Infallible like the rest of this seam: what went wrong is narrated on
-    /// `events`, and the answer says only whether it is running now.
+    /// session ends it with the game. `joining` is how the program joins that session. Infallible
+    /// like the rest of this seam: what went wrong is narrated on `events`, and the answer says only
+    /// whether it is running now.
     #[allow(clippy::too_many_arguments)]
     async fn open(
         &self,
         game_pid: i32,
         prefix: Prefix,
-        shared_env: BTreeMap<String, String>,
+        joining: crate::launch::Joining,
         program: String,
         game_version: String,
         cancel: &CancellationToken,

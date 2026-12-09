@@ -262,7 +262,7 @@ impl AddonBackend for FakeAddons {
         &self,
         _game_pid: i32,
         _prefix: Prefix,
-        _shared_env: std::collections::BTreeMap<String, String>,
+        _joining: crate::launch::Joining,
         _program: String,
         _game_version: String,
         _cancel: &CancellationToken,

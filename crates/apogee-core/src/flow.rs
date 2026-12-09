@@ -2362,7 +2362,7 @@ async fn open_program(
         // Stopped while waiting: the run's outcome says so.
         return Ok(());
     };
-    let shared_env = ctx.launch.joining_env(&prefix, game_pid).await?;
+    let joining = ctx.launch.joining(&prefix, game_pid).await;
     let game_version =
         std::fs::read_to_string(crate::patch::repo_ver_path(&profile.game_path, Repo::Game))
             .map(|text| text.trim().to_owned())
@@ -2374,7 +2374,7 @@ async fn open_program(
         .open(
             game_pid,
             prefix,
-            shared_env,
+            joining,
             program.key().to_owned(),
             game_version,
             cancel,
