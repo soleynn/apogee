@@ -5195,6 +5195,109 @@ async fn installing_a_program_that_is_off_is_refused() {
     assert!(addons.calls().is_empty(), "{:?}", addons.calls());
 }
 
+/// The game's session recorded in the profile's own prefix, as a launch leaves it.
+#[cfg(target_os = "linux")]
+async fn game_running_on(h: &Harness) -> crate::launch::leftover::RecordedGame {
+    let profile = h.store.load_profile(h.profile).unwrap();
+    crate::launch::leftover::RecordedGame::start(
+        &h.prefixes.path().join(super::prefix_name(&profile)),
+    )
+    .await
+}
+
+/// A program switched on while its game runs is not installed around it: the running game's wine
+/// server owns the prefix, and an install from out here would start a second one beside it. Nothing
+/// touches the prefix, and the refusal is the one a launch gives.
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn installing_a_program_while_its_game_runs_is_refused() {
+    let h = harness_customized(false, |profile| profile.launch.act = true);
+    let _game = game_running_on(&h).await;
+    let launch = Arc::new(FakeLaunchBackend::exiting());
+    let addons = Arc::new(FakeAddons::new());
+    let events = run(
+        program_launch(&h, launch.clone(), addons.clone()),
+        Command::InstallProgram {
+            profile: h.profile,
+            program: crate::ProgramName::Act,
+        },
+    )
+    .await;
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(CoreError::GameRunning { .. }))),
+        "{events:?}"
+    );
+    assert!(launch.prepared().is_empty(), "the prefix was prepared");
+    assert!(addons.calls().is_empty(), "{:?}", addons.calls());
+    assert!(!states(&events).contains(&FlowState::PreparingPrefix));
+}
+
+/// Every prefix action that runs wine in the prefix refuses while the game runs there, before the
+/// runtime or the setup is asked for anything. A check only reads, so it still runs.
+#[cfg(target_os = "linux")]
+#[rstest::rstest]
+#[case(PrefixAction::Create)]
+#[case(PrefixAction::Fix)]
+#[case(PrefixAction::Recreate { backup_config: true })]
+#[tokio::test]
+async fn a_prefix_action_that_changes_it_is_refused_while_the_game_runs(
+    #[case] action: PrefixAction,
+) {
+    let h = harness_customized(false, |profile| profile.launch.act = true);
+    let _game = game_running_on(&h).await;
+    let launch = Arc::new(FakeLaunchBackend::exiting());
+    let addons = Arc::new(FakeAddons::new());
+    let events = run(
+        program_launch(&h, launch.clone(), addons.clone()),
+        Command::Prefix {
+            profile: h.profile,
+            action,
+        },
+    )
+    .await;
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, Event::Error(CoreError::GameRunning { .. }))),
+        "{events:?}"
+    );
+    assert!(launch.requested().is_empty(), "{:?}", launch.requested());
+    assert!(addons.calls().is_empty(), "{:?}", addons.calls());
+    assert!(
+        !states(&events).iter().any(|state| matches!(
+            state,
+            FlowState::PreparingPrefix
+                | FlowState::FixingPrefix
+                | FlowState::BackingUp
+                | FlowState::RecreatingPrefix
+        )),
+        "{events:?}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_prefix_check_still_runs_while_the_game_runs() {
+    let h = harness(false);
+    let _game = game_running_on(&h).await;
+    let launch = Arc::new(FakeLaunchBackend::exiting());
+    let events = run(
+        program_launch(&h, launch.clone(), Arc::new(FakeAddons::new())),
+        Command::Prefix {
+            profile: h.profile,
+            action: PrefixAction::Check,
+        },
+    )
+    .await;
+
+    assert!(errors(&events).is_empty(), "{events:?}");
+    assert_eq!(launch.requested().len(), 1);
+}
+
 /// A game already running is joined at once, with nothing said about waiting.
 #[tokio::test(start_paused = true)]
 async fn a_running_game_is_joined_without_waiting() {
@@ -5271,4 +5374,21 @@ async fn stopping_an_open_that_waits_joins_nothing() {
     .await
     .unwrap();
     assert_eq!(found, None);
+}
+
+/// While one open of a program holds the lock, another is refused rather than waiting alongside it
+/// to start a second copy; once the first is done, the next open goes ahead. Another program's open
+/// is not held up.
+#[test]
+fn only_one_open_of_a_program_runs_at_a_time() {
+    let prefix = TempDir::new().unwrap();
+    let first = super::opening_lock(prefix.path(), crate::ProgramName::Act).unwrap();
+    assert!(matches!(
+        super::opening_lock(prefix.path(), crate::ProgramName::Act),
+        Err(CoreError::ProgramAlreadyOpening { ref program }) if program == "act"
+    ));
+    let other = super::opening_lock(prefix.path(), crate::ProgramName::Xivalexander);
+    assert!(other.is_ok(), "{other:?}");
+    drop(first);
+    assert!(super::opening_lock(prefix.path(), crate::ProgramName::Act).is_ok());
 }

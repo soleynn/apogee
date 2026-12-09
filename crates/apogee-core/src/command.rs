@@ -81,6 +81,9 @@ pub enum Command {
     /// Deliberately its own command rather than a step inside a launch. The drift a check can find
     /// includes one no targeted fix resolves, whose only resolution discards the prefix and
     /// everything installed into it, and a launch is not where a user should be asked about that.
+    ///
+    /// Every action but a check is refused with [`crate::CoreError::GameRunning`] while the
+    /// profile's game is running, since each runs wine in the prefix the game's wine server owns.
     Prefix {
         profile: Uuid,
         action: PrefixAction,
@@ -88,6 +91,9 @@ pub enum Command {
     /// Install a program the profile has on into its prefix now, with no game around it, creating
     /// the prefix if there is none yet, and give an application its desktop entry. What switching a
     /// program on does next, so a program is ready the moment its box is ticked.
+    ///
+    /// Refused with [`crate::CoreError::GameRunning`] while the profile's game is running; the
+    /// program stays on, and the next launch installs it.
     InstallProgram {
         profile: Uuid,
         program: crate::ProgramName,

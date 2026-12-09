@@ -187,6 +187,66 @@ pub(crate) async fn end_recorded(prefix: &Path) -> bool {
     true
 }
 
+/// A game session recorded in a prefix, as a launch leaves one: a process tree with a process named
+/// as the game in it, its root written to the prefix's record. The tree is ended when this is dropped.
+#[cfg(test)]
+pub(crate) struct RecordedGame {
+    root: std::process::Child,
+    _script: tempfile::TempDir,
+}
+
+#[cfg(test)]
+impl RecordedGame {
+    /// Start one and record it in `prefix`, which is created if it is not there. Returns once the game
+    /// can be found in the session.
+    pub(crate) async fn start(prefix: &Path) -> Self {
+        let script = tempfile::tempdir().unwrap();
+        // A script, so the process carries the game's name whatever the system's `sleep` is built
+        // as; it stays the script's own process because something follows the sleep.
+        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .map(|dir| dir.join("sh"))
+            .find(|path| path.is_file())
+            .unwrap();
+        let game = script.path().join("ffxiv_dx11.exe");
+        std::fs::write(&game, format!("#!{}\nsleep 30\ntrue\n", shell.display())).unwrap();
+        std::fs::set_permissions(&game, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap();
+        let root = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("'{}' & wait", game.display()))
+            .spawn()
+            .unwrap();
+        let recorded = Self {
+            root,
+            _script: script,
+        };
+        let root_pid = recorded.root_pid();
+        std::fs::create_dir_all(prefix).unwrap();
+        for _ in 0..50 {
+            if let Some(started) = start_time(root_pid) {
+                std::fs::write(record_path(prefix), format!("{root_pid} {started}\n")).unwrap();
+                if session_game(prefix).is_some() {
+                    return recorded;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the recorded game never came up");
+    }
+
+    pub(crate) fn root_pid(&self) -> i32 {
+        self.root.id().cast_signed()
+    }
+}
+
+#[cfg(test)]
+impl Drop for RecordedGame {
+    fn drop(&mut self) {
+        signal(&tree(self.root_pid()), rustix::process::Signal::KILL);
+        let _ = self.root.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,33 +317,15 @@ mod tests {
     #[tokio::test]
     async fn a_session_with_the_game_in_it_is_found_and_left_alone() {
         let dir = tempfile::tempdir().unwrap();
-        // A script, so the process carries the game's name whatever the system's `sleep` is built
-        // as; it stays the script's own process because something follows the sleep.
-        let shell = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|dir| dir.join("sh"))
-            .find(|path| path.is_file())
-            .unwrap();
-        let game = dir.path().join("ffxiv_dx11.exe");
-        std::fs::write(&game, format!("#!{}\nsleep 30\ntrue\n", shell.display())).unwrap();
-        std::fs::set_permissions(&game, std::os::unix::fs::PermissionsExt::from_mode(0o755))
-            .unwrap();
-        let mut root = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(format!("'{}' & wait", game.display()))
-            .spawn()
-            .unwrap();
-        let root_pid = root.id().cast_signed();
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        let started = start_time(root_pid).unwrap();
-        std::fs::write(record_path(dir.path()), format!("{root_pid} {started}\n")).unwrap();
+        let game = RecordedGame::start(dir.path()).await;
+        let root_pid = game.root_pid();
 
         let found = session_game(dir.path()).expect("the game in the session");
         assert_ne!(found, root_pid);
         assert!(!end_recorded(dir.path()).await);
         assert!(live_root(dir.path()).is_some());
 
-        signal(&tree(root_pid), rustix::process::Signal::KILL);
-        let _ = root.wait();
+        drop(game);
         assert_eq!(session_game(dir.path()), None);
     }
 }
