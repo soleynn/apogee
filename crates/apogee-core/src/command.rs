@@ -92,8 +92,9 @@ pub enum Command {
         profile: Uuid,
         program: crate::ProgramName,
     },
-    /// Open an installed program into the profile's game, which is already running, as the
-    /// program's application-menu entry does. Starts no game: with none running it fails.
+    /// Open an installed program into the profile's game, as the program's application-menu entry
+    /// does. Starts no game: with none running it waits for one, until the game starts or the run is
+    /// stopped.
     OpenProgram {
         profile: Uuid,
         program: crate::ProgramName,
@@ -498,6 +499,9 @@ pub enum FlowState {
     FixingPrefix,
     /// The prefix is being deleted and built again.
     RecreatingPrefix,
+    /// A program was asked to open into the profile's game, which is not running. It opens once the
+    /// game starts, whatever starts it; nothing is started on the prefix meanwhile.
+    WaitingForGame,
     /// The game is being prepared and spawned.
     Launching,
     /// The game process is running.

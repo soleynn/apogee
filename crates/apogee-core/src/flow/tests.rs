@@ -5191,3 +5191,81 @@ async fn installing_a_program_that_is_off_is_refused() {
     );
     assert!(addons.calls().is_empty(), "{:?}", addons.calls());
 }
+
+/// A game already running is joined at once, with nothing said about waiting.
+#[tokio::test(start_paused = true)]
+async fn a_running_game_is_joined_without_waiting() {
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let found = super::wait_for_game(
+        || Ok(Some(41)),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &tx,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found, Some(41));
+    assert!(rx.try_recv().is_err(), "a running game was waited for");
+}
+
+/// With no game, the open says it is waiting, once, and joins the game when it comes up. A game that
+/// replaces itself in its first seconds is joined as the copy that replaced it, never the one that
+/// went away; one that vanishes outright puts the open back to waiting.
+#[tokio::test(start_paused = true)]
+async fn an_open_waits_for_the_game_and_joins_the_copy_that_stays() {
+    // Looked for every two seconds: absent, absent, a first copy, then (after the settle) a
+    // replacement. Then a game that comes and goes, and one that stays.
+    let mut seen = [None, None, Some(100), Some(180)].into_iter();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let found = super::wait_for_game(
+        || Ok(seen.next().flatten()),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &tx,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found, Some(180));
+    let mut said = Vec::new();
+    while let Ok(event) = rx.try_recv() {
+        said.push(event);
+    }
+    assert_eq!(states(&said), [FlowState::WaitingForGame], "{said:?}");
+    assert_eq!(said.len(), 1, "{said:?}");
+
+    let mut seen = [None, Some(100), None, None, Some(200), Some(200)].into_iter();
+    let found = super::wait_for_game(
+        || Ok(seen.next().flatten()),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &tx,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(found, Some(200));
+}
+
+/// Stopping the run while it waits ends the wait with nothing joined.
+#[tokio::test(start_paused = true)]
+async fn stopping_an_open_that_waits_joins_nothing() {
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let stop = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(30)).await;
+        stop.cancel();
+    });
+    let found = super::wait_for_game(
+        || Ok(None),
+        Duration::from_secs(2),
+        Duration::from_secs(5),
+        &tx,
+        &cancel,
+    )
+    .await
+    .unwrap();
+    assert_eq!(found, None);
+}

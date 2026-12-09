@@ -118,6 +118,18 @@ impl ProgramName {
         }
     }
 
+    /// The name the application menu shows it under, for a program that is an application.
+    #[must_use]
+    pub fn desktop_name(self) -> Option<&'static str> {
+        self.desktop_app().map(|app| app.name)
+    }
+
+    /// The icon name its menu entry is installed under, for a program that is an application.
+    #[must_use]
+    pub fn desktop_icon(self) -> Option<&'static str> {
+        self.desktop_app().map(|app| app.identity)
+    }
+
     /// The title every window it opens starts with, for a program that runs inside the game's own
     /// process: its windows are the game's, so they stay with the game in the taskbar and are never
     /// raised above it. `None` for one that opens no windows, or one that is an application.

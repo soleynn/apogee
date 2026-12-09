@@ -139,6 +139,7 @@ fn state_value(state: &FlowState) -> Value {
         FlowState::NoPrefix => json!({ "kind": "noPrefix" }),
         FlowState::FixingPrefix => json!({ "kind": "fixingPrefix" }),
         FlowState::RecreatingPrefix => json!({ "kind": "recreatingPrefix" }),
+        FlowState::WaitingForGame => json!({ "kind": "waitingForGame" }),
         FlowState::Launching => json!({ "kind": "launching" }),
         FlowState::Running => json!({ "kind": "running" }),
         FlowState::Detached => json!({ "kind": "detached" }),

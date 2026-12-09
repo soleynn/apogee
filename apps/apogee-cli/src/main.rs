@@ -634,7 +634,8 @@ enum ProgramAction {
     Disable(ProgramArgs),
     /// Choose when an installed program starts: with every launch, or only when it is opened.
     Start(ProgramStartArgs),
-    /// Open an installed program into the profile's running game. This is what its menu entry runs.
+    /// Open an installed program into the profile's game, waiting for the game to start if it is not
+    /// running. This is what its menu entry runs.
     Open(ProgramArgs),
 }
 
@@ -1373,33 +1374,33 @@ async fn run(cli: Cli) -> Result<ExitCode, CliError> {
         } => {
             let profile = resolve_profile(&core, &args.target.profile)?;
             let program = ProgramName::from(args.program);
-            let what = match program {
-                ProgramName::Act => "ACT",
-                ProgramName::Xivalexander => "XivAlexander",
-                _ => "Dalamud",
-            };
+            let what = program.desktop_name().unwrap_or(program.key());
+            let icon = program.desktop_icon().unwrap_or("apogee");
             let command = Command::OpenProgram {
                 profile: profile.id,
                 program,
             };
-            // Run from a menu entry there is no terminal to read a failure in, so it is also put up
-            // as a desktop notification.
+            // Run from a menu entry there is no terminal to read anything in, so a wait for the game
+            // and a failure are also put up as desktop notifications.
+            let menu = !std::io::IsTerminal::is_terminal(&io::stderr());
             let mut failure = None;
             let status = drive_observing(&core, command, event_format, |event| {
-                if let Event::Error(error) = event
-                    && failure.is_none()
-                {
-                    failure = Some(open_failure_text(error, what));
+                match event {
+                    Event::State(FlowState::WaitingForGame) if menu => {
+                        notify(icon, &format!("{what} opens once the game starts."));
+                    }
+                    Event::Error(error) if failure.is_none() => {
+                        failure = Some(open_failure_text(error, what));
+                    }
+                    _ => {}
                 }
                 Ok(())
             })
             .await?;
             if let Some(text) = failure
-                && !std::io::IsTerminal::is_terminal(&io::stderr())
+                && menu
             {
-                let _ = std::process::Command::new("notify-send")
-                    .args(["--app-name=Apogee", "--icon=apogee-act", "Apogee", &text])
-                    .status();
+                notify(icon, &text);
             }
             Ok(status)
         }
@@ -2585,6 +2586,18 @@ fn build_core() -> Result<Core, CliError> {
     Ok(Core::with_passphrase(config, passphrase)?)
 }
 
+/// Put `text` up as a desktop notification under `icon`, for a command run with no terminal.
+fn notify(icon: &str, text: &str) {
+    let _ = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=Apogee",
+            &format!("--icon={icon}"),
+            "Apogee",
+            text,
+        ])
+        .status();
+}
+
 /// What a failed `program open` of `what` says to someone who clicked its menu entry.
 fn open_failure_text(error: &apogee_core::CoreError, what: &str) -> String {
     use apogee_core::CoreError;
@@ -3684,6 +3697,9 @@ fn render_state(state: &FlowState) -> String {
         // whoever sent it: an address that is not the user's phone is the only sign of that.
         FlowState::PushedCodeReceived { from } => {
             format!("state: a one-time code arrived from {from}")
+        }
+        FlowState::WaitingForGame => {
+            "state: waiting for the game to start; Ctrl-C stops waiting".to_owned()
         }
         other => format!("state: {other:?}"),
     }

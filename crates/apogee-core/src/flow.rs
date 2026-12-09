@@ -900,6 +900,7 @@ fn observe_status(store: &Store, profile: Uuid, event: &Event) -> Result<(), Sto
             | State::NoPrefix
             | State::FixingPrefix
             | State::RecreatingPrefix
+            | State::WaitingForGame
             | State::Launching
             | State::SupervisingAddons,
         )
@@ -2304,7 +2305,9 @@ async fn install_program(
     Ok(())
 }
 
-/// Open the installed `program` into the profile's game, which has to be running already.
+/// Open the installed `program` into the profile's game. With no game running it waits for one,
+/// started by this launcher or any other way, and joins it; it never starts anything on the prefix
+/// itself, since a second wine server there would split the program from the game.
 async fn open_program(
     ctx: &FlowContext,
     profile_id: Uuid,
@@ -2335,8 +2338,10 @@ async fn open_program(
             profile: profile.id,
             program: program.key().to_owned(),
         })?;
-    let Some(game_pid) = running_game_pid(prefix.path(), &profile.game_path)? else {
-        return Err(CoreError::GameNotRunning);
+    let find = || running_game_pid(prefix.path(), &profile.game_path);
+    let Some(game_pid) = wait_for_game(find, GAME_POLL, GAME_SETTLE, tx, cancel).await? else {
+        // Stopped while waiting: the run's outcome says so.
+        return Ok(());
     };
     let shared_env = ctx.launch.joining_env(&prefix, game_pid).await?;
     let game_version =
@@ -2362,6 +2367,56 @@ async fn open_program(
         crate::addons::Opened::NotStarted => Err(CoreError::ProgramNotOpened {
             program: program.key().to_owned(),
         }),
+    }
+}
+
+/// How often an open waiting for the game looks for it.
+const GAME_POLL: std::time::Duration = std::time::Duration::from_secs(2);
+/// How long a game that came up while an open waited is given before it is joined. A client can end
+/// the copy it started and bring up a fresh one a second or two in, and joining the copy that is
+/// about to go would join nothing.
+const GAME_SETTLE: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The pid of the game `find` reports, waiting for one to come up if none is running. Says
+/// [`FlowState::WaitingForGame`] once, when it starts waiting. A game found only after waiting is
+/// looked for again `settle` later, which follows a client that replaced itself; if it has gone by
+/// then, the wait goes on. `None` is the run being stopped first.
+async fn wait_for_game(
+    mut find: impl FnMut() -> Result<Option<i32>, CoreError>,
+    every: std::time::Duration,
+    settle: std::time::Duration,
+    tx: &UnboundedSender<Event>,
+    cancel: &CancellationToken,
+) -> Result<Option<i32>, CoreError> {
+    // Whether `wait` ran out rather than the run being stopped.
+    let paused = async |wait| {
+        tokio::select! {
+            () = cancel.cancelled() => false,
+            () = tokio::time::sleep(wait) => true,
+        }
+    };
+    let mut waited = false;
+    loop {
+        match find()? {
+            Some(pid) if !waited => return Ok(Some(pid)),
+            Some(_) => {
+                if !paused(settle).await {
+                    return Ok(None);
+                }
+                if let Some(pid) = find()? {
+                    return Ok(Some(pid));
+                }
+            }
+            None => {
+                if !waited {
+                    emit(tx, FlowState::WaitingForGame);
+                    waited = true;
+                }
+                if !paused(every).await {
+                    return Ok(None);
+                }
+            }
+        }
     }
 }
 
