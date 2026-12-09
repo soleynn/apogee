@@ -112,6 +112,10 @@ pub enum CoreError {
     /// `program` was not started; why is on the event stream before this.
     #[error("{program} was not started")]
     ProgramNotOpened { program: String },
+    /// Another open of `program` into this profile's game is already under way, waiting for the
+    /// game or starting the program, so this one does nothing: two would start two copies.
+    #[error("{program} is already being opened")]
+    ProgramAlreadyOpening { program: String },
     /// Opening a program into the game needs the game running.
     #[error("the game is not running")]
     GameNotRunning,

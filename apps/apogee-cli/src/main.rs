@@ -2710,6 +2710,9 @@ fn open_failure_text(error: &apogee_core::CoreError, what: &str) -> String {
             "The game was started before {what} was installed. Restart the game, then open {what}."
         ),
         CoreError::ProgramOff { .. } => format!("{what} is not installed for this profile."),
+        CoreError::ProgramAlreadyOpening { .. } => {
+            format!("{what} is already on its way: it opens once the game starts.")
+        }
         // Most often an update the catalog published that is not installed yet, which needs the game
         // closed; the event stream before this says which.
         CoreError::ProgramNotOpened { .. } => format!(

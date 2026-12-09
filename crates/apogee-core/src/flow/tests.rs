@@ -5375,3 +5375,20 @@ async fn stopping_an_open_that_waits_joins_nothing() {
     .unwrap();
     assert_eq!(found, None);
 }
+
+/// While one open of a program holds the lock, another is refused rather than waiting alongside it
+/// to start a second copy; once the first is done, the next open goes ahead. Another program's open
+/// is not held up.
+#[test]
+fn only_one_open_of_a_program_runs_at_a_time() {
+    let prefix = TempDir::new().unwrap();
+    let first = super::opening_lock(prefix.path(), crate::ProgramName::Act).unwrap();
+    assert!(matches!(
+        super::opening_lock(prefix.path(), crate::ProgramName::Act),
+        Err(CoreError::ProgramAlreadyOpening { ref program }) if program == "act"
+    ));
+    let other = super::opening_lock(prefix.path(), crate::ProgramName::Xivalexander);
+    assert!(other.is_ok(), "{other:?}");
+    drop(first);
+    assert!(super::opening_lock(prefix.path(), crate::ProgramName::Act).is_ok());
+}

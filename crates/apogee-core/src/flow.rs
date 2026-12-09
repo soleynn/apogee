@@ -2354,6 +2354,9 @@ async fn open_program(
             profile: profile.id,
             program: program.key().to_owned(),
         })?;
+    // Held until this open is done, so opens made while one waits for the game do not each start a
+    // copy when it comes up; once one has started the program, the next finds it already running.
+    let _opening = opening_lock(prefix.path(), program)?;
     let find = || running_game_pid(prefix.path(), &profile.game_path);
     let Some(game_pid) = wait_for_game(find, GAME_POLL, GAME_SETTLE, tx, cancel).await? else {
         // Stopped while waiting: the run's outcome says so.
@@ -2383,6 +2386,36 @@ async fn open_program(
         crate::addons::Opened::NotStarted => Err(CoreError::ProgramNotOpened {
             program: program.key().to_owned(),
         }),
+    }
+}
+
+/// Take the lock on opening `program` into the game whose prefix is `prefix`, or
+/// [`CoreError::ProgramAlreadyOpening`] when another open holds it. The lock is the open file's own
+/// and goes with it, so an open that dies cannot leave it held.
+fn opening_lock(
+    prefix: &std::path::Path,
+    program: crate::ProgramName,
+) -> Result<std::fs::File, CoreError> {
+    let path = prefix.join(format!("opening-{}.lock", program.key()));
+    let failed = |source| -> CoreError {
+        crate::StoreError::Io {
+            path: path.clone(),
+            source,
+        }
+        .into()
+    };
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(failed)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => Err(CoreError::ProgramAlreadyOpening {
+            program: program.key().to_owned(),
+        }),
+        Err(std::fs::TryLockError::Error(error)) => Err(failed(error)),
     }
 }
 
